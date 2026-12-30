@@ -13,65 +13,64 @@ jobs:
     name: Release archive contract
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.14'
+      - name: Compute test version from run identifiers
+        id: version
+        run: |
+          # Generate a unique X.Y.Z test version from the run number so the
+          # pipeline provably does not freeze a hardcoded version. The version
+          # is centralized here and propagated to packaging, artifact name,
+          # grep patterns, controls and the regression suite.
+          VERSION="0.0.${{ github.run_number }}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Test version: ${VERSION}"
       - name: Packaging script unit tests
         run: python3 -m unittest tools.test_release -v
       - name: Create archive
-        run: python3 tools/release.py create --version 0.1.0 --out dist/
-      - name: Verify archive
-        run: python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
-      - name: Check mistral.json at root
-        run: tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -qx 'mistral.json'
-      - name: Check no wrapping directory
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 tools/release.py create --version "$VERSION" --out dist/
+      - name: Verify archive contract
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -q '^mistral-review-workflow/'; then
-            echo "Archive has a wrapping directory" >&2
-            exit 1
-          fi
-      - name: Check no deployment block in mistral.json
-        run: |
-          if tar -xzf dist/mistral-review-workflow_0.1.0.tar.gz -O mistral.json | grep -q '"deployment"'; then
-            echo "mistral.json contains a deployment block" >&2
-            exit 1
-          fi
-      - name: Check no denied files
-        run: |
-          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -E '(^|/)\.env$|\.pem$|\.key$|(^|/)\.setup/|(^|/)node_modules/|(^|/)\.git/'; then
-            echo "Denied file found in archive" >&2
-            exit 1
-          fi
-      - name: Check checksums.txt is external and well-formed
-        run: |
-          test -f dist/checksums.txt
-          grep -qE '^[0-9a-f]{64}  mistral-review-workflow_0\.1\.0\.tar\.gz$' dist/checksums.txt
-          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -qx 'checksums.txt'; then
-            echo "checksums.txt must be external, not inside the archive" >&2
-            exit 1
-          fi
+          # Shared verification script, also used by the release workflow:
+          # manifest at root, no wrapping directory, no deployment block, no
+          # denied files, external well-formed checksums.txt with the digest
+          # actually verified, LICENSE at root when present.
+          bash tools/verify-archive.sh \
+            --archive "dist/mistral-review-workflow_${VERSION}.tar.gz" \
+            --checksums dist/checksums.txt \
+            --source .
       - name: Regression tests
-        run: bash tests/regression/archive-contract.sh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          export TEST_VERSION="$VERSION"
+          bash tests/regression/archive-contract.sh
+          bash tests/regression/verify-archive.sh
+          bash tests/regression/release-tag.sh
       - name: Upload archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mistral-review-workflow-0.1.0
-          path: dist/
+          name: mistral-review-workflow-${{ steps.version.outputs.version }}
+          # Only the archive and checksums.txt: the verifier's temporary
+          # listings live in a mktemp directory, never in dist/.
+          path: |
+            dist/mistral-review-workflow_${{ steps.version.outputs.version }}.tar.gz
+            dist/checksums.txt
 
   python:
     name: Worker tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: '0.13.7'
-      - name: Set up Python
-        run: uv python install 3.14
-      - name: Install dependencies
-        run: bash tools/uv.sh sync --all-packages --frozen
       - name: Run worker tests
-        run: |
-          env RUN_PG_CONTRACT= MISTRAL_SECRETS_ENABLED=false MISTRAL_SDK_TELEMETRY=false TEMPORAL_PAYLOAD_ENCRYPTION=null \
-            bash tools/uv.sh run --no-sync pytest -o asyncio_mode=auto apps/worker/tests packages/py/env/tests packages/py/utils/tests
+        # Shared entrypoint, also used by the release workflow.
+        run: bash tools/run-worker-tests.sh

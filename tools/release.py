@@ -44,6 +44,8 @@ WHITELIST_FILES = frozenset(
         "mistral.json",
         "README.md",
         "AGENTS.md",
+        "LICENSE",
+        "NOTICE",
         "package.json",
         "pyproject.toml",
         "uv.lock",

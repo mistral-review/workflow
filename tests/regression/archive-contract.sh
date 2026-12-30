@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
 # Regression tests for the release archive contract.
 # Run from the repository root: bash tests/regression/archive-contract.sh
+#
+# The TEST_VERSION environment variable selects the version under test.
+# It defaults to a non-0.1.0 version so the suite provably does not depend
+# on a frozen version. CI sets TEST_VERSION from the run identifiers.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST="$(mktemp -d)"
 trap 'rm -rf "$DIST"' EXIT
 
+VERSION="${TEST_VERSION:-1.2.3}"
+ARCHIVE_NAME="mistral-review-workflow_${VERSION}.tar.gz"
+
 fail() { echo "FAIL: $1" >&2; exit 1; }
 pass() { echo "PASS: $1"; }
 
+echo "== Test version: ${VERSION} =="
+
 echo "== Test 1: archive create produces correctly named file =="
-python3 "$ROOT/tools/release.py" create --source "$ROOT" --version 0.1.0 --out "$DIST"
-ARCHIVE="$DIST/mistral-review-workflow_0.1.0.tar.gz"
+python3 "$ROOT/tools/release.py" create --source "$ROOT" --version "$VERSION" --out "$DIST"
+ARCHIVE="$DIST/$ARCHIVE_NAME"
 [ -f "$ARCHIVE" ] || fail "archive not created"
 pass "archive created at $ARCHIVE"
 
 echo "== Test 2: external checksums.txt exists in sha256sum format =="
 [ -f "$DIST/checksums.txt" ] || fail "checksums.txt not created"
 # sha256sum format: <64 hex chars><space><space><filename>
-grep -qE '^[0-9a-f]{64}  mistral-review-workflow_0\.1\.0\.tar\.gz$' "$DIST/checksums.txt" \
+grep -qE "^[0-9a-f]{64}  mistral-review-workflow_${VERSION//./\\.}\.tar\.gz$" "$DIST/checksums.txt" \
   || fail "checksums.txt is not in sha256sum format"
 pass "checksums.txt in sha256sum format"
 
@@ -49,7 +58,11 @@ fi
 pass "no wrapping directory"
 
 echo "== Test 7: no deployment block in mistral.json =="
-if tar -xzf "$ARCHIVE" -O mistral.json | grep -q '"deployment"'; then
+# Extract mistral.json to a file before grepping: same SIGPIPE concern as
+# listing the archive (see Test 5).
+MANIFEST_EXTRACT="$DIST/mistral.json.extracted"
+tar -xzf "$ARCHIVE" -O mistral.json > "$MANIFEST_EXTRACT"
+if grep -q '"deployment"' "$MANIFEST_EXTRACT"; then
   fail "mistral.json contains deployment block"
 fi
 pass "no deployment block"
@@ -108,21 +121,42 @@ echo "== Test 13: archive create rejects missing mistral.json =="
 EMPTY="$DIST/empty"
 mkdir -p "$EMPTY"
 echo "hello" > "$EMPTY/README.md"
-if python3 "$ROOT/tools/release.py" create --source "$EMPTY" --version 0.1.0 --out "$DIST" 2>/dev/null; then
+if python3 "$ROOT/tools/release.py" create --source "$EMPTY" --version "$VERSION" --out "$DIST" 2>/dev/null; then
   fail "archive created without mistral.json"
 fi
 pass "missing mistral.json rejected"
 
-echo "== Test 14: version is parameterizable =="
-python3 "$ROOT/tools/release.py" create --source "$ROOT" --version 1.2.3 --out "$DIST"
-[ -f "$DIST/mistral-review-workflow_1.2.3.tar.gz" ] || fail "parameterized version archive not created"
-grep -q 'mistral-review-workflow_1\.2\.3\.tar\.gz' "$DIST/checksums.txt" \
-  || fail "checksums.txt not updated for parameterized version"
-pass "version parameterizable"
+echo "== Test 14: LICENSE at archive root when present in source =="
+if [ -f "$ROOT/LICENSE" ]; then
+  grep -qx 'LICENSE' "$LISTING" || fail "LICENSE present in source but missing from archive"
+  tar -xzf "$ARCHIVE" -O LICENSE > "$DIST/LICENSE.extracted"
+  grep -q 'Apache License' "$DIST/LICENSE.extracted" || fail "archive LICENSE is not Apache-2.0"
+  grep -q 'Version 2\.0' "$DIST/LICENSE.extracted" || fail "archive LICENSE is not Apache-2.0"
+  pass "LICENSE at archive root, Apache-2.0"
+else
+  pass "no LICENSE in source tree (presence check skipped)"
+fi
 
-echo "== Test 15: packaging script unit tests pass =="
+echo "== Test 15: shared verification script accepts the archive =="
+bash "$ROOT/tools/verify-archive.sh" \
+  --archive "$ARCHIVE" \
+  --checksums "$DIST/checksums.txt" \
+  --source "$ROOT" \
+  || fail "shared verification script rejected a valid archive"
+pass "shared verification script accepts the archive"
+
+echo "== Test 16: version is parameterizable (second, different version) =="
+ALT_VERSION="9.8.7"
+[ "$ALT_VERSION" = "$VERSION" ] && ALT_VERSION="2.3.4"
+python3 "$ROOT/tools/release.py" create --source "$ROOT" --version "$ALT_VERSION" --out "$DIST"
+[ -f "$DIST/mistral-review-workflow_${ALT_VERSION}.tar.gz" ] || fail "parameterized version archive not created"
+grep -q "mistral-review-workflow_${ALT_VERSION//./\\.}\.tar\.gz" "$DIST/checksums.txt" \
+  || fail "checksums.txt not updated for parameterized version"
+pass "version parameterizable (tested with ${VERSION} and ${ALT_VERSION})"
+
+echo "== Test 17: packaging script unit tests pass =="
 (cd "$ROOT" && python3 -m unittest tools.test_release 2>&1) || fail "unit tests failed"
 pass "unit tests pass"
 
 echo ""
-echo "All regression tests passed."
+echo "All regression tests passed (version ${VERSION})."

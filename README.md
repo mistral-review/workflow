@@ -134,4 +134,17 @@ matching the consumer contract in the sibling CLI repository.
 
 ## License
 
-See the repository root for license information.
+This project is licensed under the **Apache License 2.0**. See the
+[LICENSE](LICENSE) file at the repository root for the full text.
+
+## Contributing
+
+Contributions are welcome. Please read the
+[contributing guidelines](CONTRIBUTING.md) before opening a pull
+request.
+
+## Security
+
+To report a security vulnerability, please follow the
+[security policy](SECURITY.md). Do not open a public issue for
+security-sensitive reports.

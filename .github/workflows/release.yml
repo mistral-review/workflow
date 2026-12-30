@@ -1,0 +1,261 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version in strict X.Y.Z format (the tag vX.Y.Z must already exist on main)'
+        required: true
+        type: string
+      confirm:
+        description: 'Type RELEASE to confirm this is an intentional release publication'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Release archive build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag_sha: ${{ steps.tag.outputs.tag_sha }}
+    steps:
+      - name: Validate dispatch inputs
+        id: validate
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          # Manual dispatch from main only.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Releases can only be dispatched from main (got ref $GITHUB_REF)." >&2
+            exit 1
+          fi
+          # Inputs reach the script only through the environment, never by
+          # interpolation into the script text, and are compared as data.
+          if [ "$INPUT_CONFIRM" != "RELEASE" ]; then
+            echo "Release not confirmed: set the confirm input to exactly RELEASE." >&2
+            exit 1
+          fi
+          # Full-string bash match: a grep on a here-string would accept any
+          # one valid line of a multiline input.
+          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$INPUT_VERSION': expected strict X.Y.Z (e.g. 1.0.0)." >&2
+            exit 1
+          fi
+          echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release dispatch validated for v$INPUT_VERSION on main."
+
+      - name: Check out main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Verify release tag on main
+        id: tag
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Shared script: the tag must exist on origin and resolve to a
+          # commit on main's history. It prints the exact commit SHA.
+          TAG_SHA="$(bash tools/verify-release-tag.sh "$VERSION")"
+          echo "tag_sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
+          echo "Tag v$VERSION verified on main at $TAG_SHA"
+
+      - name: Check out the exact tagged commit
+        env:
+          TAG_SHA: ${{ steps.tag.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          # Detached checkout of the exact SHA: no branch or tag name is
+          # resolved, so the checkout cannot be ambiguous.
+          git checkout --detach "$TAG_SHA"
+          echo "Checked out $(git rev-parse HEAD)"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+
+      - name: Packaging script unit tests
+        run: python3 -m unittest tools.test_release -v
+
+      - name: Create archive
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: python3 tools/release.py create --version "$VERSION" --out dist/
+
+      - name: Verify archive contract
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          # Same shared verification as CI, plus the publication gate: an
+          # Apache-2.0 LICENSE must sit at the archive root.
+          bash tools/verify-archive.sh \
+            --archive "dist/mistral-review-workflow_${VERSION}.tar.gz" \
+            --checksums dist/checksums.txt \
+            --source . \
+            --require-license
+
+      - name: Regression tests
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          export TEST_VERSION="$VERSION"
+          bash tests/regression/archive-contract.sh
+          bash tests/regression/verify-archive.sh
+          bash tests/regression/release-tag.sh
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: '0.13.7'
+
+      - name: Run worker tests
+        run: bash tools/run-worker-tests.sh
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mistral-review-workflow-${{ steps.validate.outputs.version }}
+          # Exactly the two assets the CLI consumes. The verifier's temporary
+          # listings live in a mktemp directory, never in dist/.
+          path: |
+            dist/mistral-review-workflow_${{ steps.validate.outputs.version }}.tar.gz
+            dist/checksums.txt
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    # Isolated publication job: contents:write is granted here only, and this
+    # job never checks out the repository or executes repository code.
+    permissions:
+      contents: write
+    steps:
+      - name: Validate dispatch inputs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+          BUILD_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_TAG_SHA: ${{ needs.build.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Releases can only be dispatched from main (got ref $GITHUB_REF)." >&2
+            exit 1
+          fi
+          if [ "$INPUT_CONFIRM" != "RELEASE" ]; then
+            echo "Release not confirmed: set the confirm input to exactly RELEASE." >&2
+            exit 1
+          fi
+          # Full-string bash match: a grep on a here-string would accept any
+          # one valid line of a multiline input.
+          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$INPUT_VERSION': expected strict X.Y.Z (e.g. 1.0.0)." >&2
+            exit 1
+          fi
+          # The raw inputs must agree with what the build job validated.
+          if [ "$INPUT_VERSION" != "$BUILD_VERSION" ] || [ -z "$BUILD_TAG_SHA" ]; then
+            echo "Dispatch inputs do not match the validated build outputs." >&2
+            exit 1
+          fi
+          echo "Publication inputs validated for v$INPUT_VERSION."
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mistral-review-workflow-${{ needs.build.outputs.version }}
+          path: release-assets
+
+      - name: Verify tag, assets, digest and license before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_SHA: ${{ needs.build.outputs.tag_sha }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          ARCHIVE="release-assets/mistral-review-workflow_${VERSION}.tar.gz"
+          CHECKSUMS="release-assets/checksums.txt"
+
+          # Exactly the two contract assets, nothing else.
+          [ -f "$ARCHIVE" ] || { echo "missing archive asset $ARCHIVE" >&2; exit 1; }
+          [ -f "$CHECKSUMS" ] || { echo "missing checksums asset $CHECKSUMS" >&2; exit 1; }
+          ASSET_COUNT="$(find release-assets -type f | wc -l | tr -d '[:space:]')"
+          if [ "$ASSET_COUNT" != "2" ]; then
+            echo "expected exactly 2 release assets, found $ASSET_COUNT" >&2
+            exit 1
+          fi
+
+          # The tag must still exist on the remote and still point at the
+          # exact commit that was built and verified (annotated tags are
+          # dereferenced until a commit is reached).
+          RESP="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha + " " + .object.type')" \
+            || { echo "tag $TAG does not exist on the remote" >&2; exit 1; }
+          SHA="${RESP%% *}"
+          TYPE="${RESP##* }"
+          while [ "$TYPE" = "tag" ]; do
+            RESP="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${SHA}" --jq '.object.sha + " " + .object.type')" \
+              || { echo "cannot dereference tag object $SHA" >&2; exit 1; }
+            SHA="${RESP%% *}"
+            TYPE="${RESP##* }"
+          done
+          if [ "$TYPE" != "commit" ]; then
+            echo "tag $TAG does not resolve to a commit (got $TYPE)" >&2
+            exit 1
+          fi
+          if [ "$SHA" != "$EXPECTED_SHA" ]; then
+            echo "tag $TAG now points at $SHA but the verified build used $EXPECTED_SHA" >&2
+            exit 1
+          fi
+          echo "tag $TAG still points at the verified commit $SHA"
+
+          # Never overwrite an existing release.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "a release for $TAG already exists; refusing to overwrite it" >&2
+            exit 1
+          fi
+
+          # Really verify the digest of the downloaded archive.
+          (cd release-assets && sha256sum -c checksums.txt)
+
+          # Never publish without an Apache-2.0 LICENSE inside the archive.
+          LISTING="$(mktemp)"
+          tar -tzf "$ARCHIVE" > "$LISTING"
+          if ! grep -qx 'LICENSE' "$LISTING"; then
+            echo "archive has no LICENSE at its root" >&2
+            exit 1
+          fi
+          tar -xzf "$ARCHIVE" -O LICENSE > "$LISTING.license"
+          if ! grep -q 'Apache License' "$LISTING.license" || ! grep -q 'Version 2\.0' "$LISTING.license"; then
+            echo "archive LICENSE is not the Apache-2.0 text" >&2
+            exit 1
+          fi
+          rm -f "$LISTING" "$LISTING.license"
+          echo "archive carries an Apache-2.0 LICENSE"
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          # --verify-tag fails if the tag is missing on the remote; the
+          # existing-release check above plus gh's own conflict error mean
+          # this never overwrites a published release.
+          gh release create "$TAG" \
+            "release-assets/mistral-review-workflow_${VERSION}.tar.gz" \
+            "release-assets/checksums.txt" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes "Mistral Review workflow $VERSION. Assets: mistral-review-workflow_${VERSION}.tar.gz and checksums.txt (SHA256, sha256sum format), built from the tagged commit on main. See docs/release-contract.md."
+          echo "Published GitHub release $TAG"

@@ -206,6 +206,17 @@ class TestCollectFiles(unittest.TestCase):
             with self.assertRaises(release.ReleaseError, msg="symlink"):
                 release.collect_files(src)
 
+    def test_license_and_notice_are_whitelisted_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = build_source_tree(Path(tmp))
+            (src / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n", encoding="utf-8"
+            )
+            (src / "NOTICE").write_text("Attribution notices\n", encoding="utf-8")
+            files = {rel.as_posix() for rel in release.collect_files(src)}
+            self.assertIn("LICENSE", files)
+            self.assertIn("NOTICE", files)
+
 
 class TestManifestValidation(unittest.TestCase):
     def test_valid_manifest(self) -> None:
@@ -286,6 +297,18 @@ class TestCreateArchive(unittest.TestCase):
             self.assertIn("mistral.json", names)
             self.assertFalse(any(name.startswith("mistral-review-workflow/") for name in names))
             self.assertFalse(any(name.startswith("/") for name in names))
+
+    def test_create_includes_license_at_root_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            (src / "LICENSE").write_text(
+                "Apache License\nVersion 2.0, January 2004\n", encoding="utf-8"
+            )
+            archive = release.create_archive(src, tmp_path / "dist", "0.1.0")
+            with tarfile.open(archive, "r:gz") as tar:
+                names = tar.getnames()
+            self.assertIn("LICENSE", names)
 
     def test_create_refuses_invalid_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
