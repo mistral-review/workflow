@@ -1,13 +1,15 @@
 # Release contract
 
 This document defines the contract between the release archives produced by
-`tools/release.py` and the consumer in the sibling CLI repository
+`tools/release.py` and the consumer in the sibling CLI repository, the
+official CLI [mistral-review/cli](https://github.com/mistral-review/cli)
 (`cli/internal/release/release.go`).
 
 ## Release distribution
 
-No release has been published yet. When releases are published, they will
-appear on the GitHub repository `mistral-review/workflow` under tags `vX.Y.Z`.
+Releases are published on the GitHub repository `mistral-review/workflow`
+under tags `vX.Y.Z`, on the
+[releases page](https://github.com/mistral-review/workflow/releases).
 
 Each release carries two assets:
 
@@ -23,12 +25,22 @@ Releases are published manually through the **Release** workflow
 workflow artifact alone is not consumable: the two assets must be attached to
 a published GitHub release on the tag.
 
-The first planned version is **0.1.0**. Until a release is published, build
-the archive locally:
+Consumers download the two assets and verify the SHA256 digest **before
+extracting** the archive (replace `X.Y.Z` with the released version):
 
 ```bash
-python3 tools/release.py create --version 0.1.0 --out dist/
+curl -fsSL -o mistral-review-workflow_X.Y.Z.tar.gz \
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/mistral-review-workflow_X.Y.Z.tar.gz
+curl -fsSL -o checksums.txt \
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/checksums.txt
+shasum -a 256 -c checksums.txt   # must report OK before extracting
+tar -xzf mistral-review-workflow_X.Y.Z.tar.gz
 ```
+
+The official CLI ([github.com/mistral-review/cli](https://github.com/mistral-review/cli))
+performs this download and verification automatically. Building the archive
+locally from a clone remains available for development — see
+[Packaging script](#packaging-script).
 
 ## CI versioning
 

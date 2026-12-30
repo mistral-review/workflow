@@ -2,9 +2,11 @@
 
 ## Supported versions
 
-Security fixes land on the `main` branch and ship in the next release
-archive. No versioned release is published yet; the current code is built
-from `main` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+Security fixes land on the `main` branch and ship in the next published
+release. Run the latest release from the
+[releases page](https://github.com/mistral-review/workflow/releases) and
+verify its archive against `checksums.txt` before extraction. Fixes are
+developed and verified on `main` (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Reporting a vulnerability
 
