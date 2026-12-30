@@ -1,0 +1,348 @@
+# Release contract
+
+This document defines the contract between the release archives produced by
+`tools/release.py` and the consumer in the sibling CLI repository
+(`cli/internal/release/release.go`).
+
+## Release distribution
+
+No release has been published yet. When releases are published, they will
+appear on the GitHub repository `mistral-review/workflow` under tags `vX.Y.Z`.
+
+Each release carries two assets:
+
+| Asset | Description |
+| --- | --- |
+| `mistral-review-workflow_X.Y.Z.tar.gz` | Gzipped tar archive of the workflow runtime |
+| `checksums.txt` | SHA256 digest of the archive, in `sha256sum` format |
+
+Releases are published manually through the **Release** workflow
+(`.github/workflows/release.yml`), dispatched from `main` only — see
+[Release workflow](#release-workflow). The CLI downloads the assets from
+`https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/`, so a
+workflow artifact alone is not consumable: the two assets must be attached to
+a published GitHub release on the tag.
+
+The first planned version is **0.1.0**. Until a release is published, build
+the archive locally:
+
+```bash
+python3 tools/release.py create --version 0.1.0 --out dist/
+```
+
+## CI versioning
+
+The CI workflow (`.github/workflows/ci.yml`) does **not** freeze a hardcoded
+version. On every run (push to `main` or pull request) it generates a unique
+test version from the run identifiers:
+
+```text
+0.0.<github.run_number>
+```
+
+This version is computed once in a dedicated step, exposed as a step output,
+and propagated consistently to:
+
+- the `tools/release.py create --version` packaging call;
+- the archive filename (`mistral-review-workflow_<version>.tar.gz`);
+- the shared archive verification (`tools/verify-archive.sh`): root
+  manifest, no wrapping directory, no `deployment` block, no denied files,
+  external well-formed `checksums.txt` with the digest actually verified;
+- the regression suites, via the `TEST_VERSION` environment variable;
+- the uploaded artifact name (`mistral-review-workflow-<version>`), which
+  carries exactly the archive and `checksums.txt`.
+
+Because the version changes on every run, a regression that silently falls
+back to a frozen `0.1.0` would fail the format and naming checks.
+
+All archive listings are written to a file before any `grep` is applied.
+Piping `tar -tzf` into `grep -q` makes GNU tar die on SIGPIPE (exit 2) when
+`grep` stops reading early, and `pipefail` turns that into a spurious
+failure on Linux.
+
+All GitHub Actions in both workflows are pinned to full-length commit SHAs
+(with the version in a comment). The workflows request only `contents: read`
+at the top level — fork pull requests receive the same read-only token
+automatically — and only the release workflow's isolated `publish` job
+elevates to `contents: write` (see below).
+
+## Release workflow
+
+A separate, manually triggered workflow (`.github/workflows/release.yml`)
+builds, verifies and **publishes** a GitHub release from a stable tag. It runs
+only on `workflow_dispatch` from `main`; nothing is published automatically on
+push or tag creation.
+
+To run it:
+
+1. Create and push the tag on `main`:
+   ```bash
+   git tag v1.0.0 main
+   git push origin v1.0.0
+   ```
+2. Open the **Actions** tab, select the **Release** workflow, and click
+   **Run workflow** with `main` selected as the branch.
+3. Enter the version (e.g. `1.0.0`) and type `RELEASE` in the confirmation
+   field.
+
+The workflow has two jobs.
+
+**`build` — Release archive build** (`contents: read`):
+
+- refuses to proceed unless the dispatch ref is `refs/heads/main`, the
+  confirmation field is exactly `RELEASE`, and the version matches strict
+  `X.Y.Z`; inputs reach the shell only through step `env`, never by
+  interpolation into script text;
+- checks out `main` with full history, then runs
+  `tools/verify-release-tag.sh`: the tag `v<version>` must exist on `origin`
+  and resolve (annotated tags are dereferenced) to a commit that is an
+  ancestor of `origin/main`;
+- checks out that exact commit SHA with `git checkout --detach` — no branch
+  or tag name is resolved, so the checkout cannot be ambiguous;
+- runs the packaging unit tests, creates the archive, and verifies it with
+  the shared `tools/verify-archive.sh --require-license` (the same checks as
+  CI, plus the Apache-2.0 LICENSE gate);
+- runs the three regression suites with `TEST_VERSION` set to the release
+  version, and the worker tests through the shared
+  `tools/run-worker-tests.sh` — the same suites as CI, with no copied steps;
+- uploads exactly two files as the workflow artifact:
+  `mistral-review-workflow_<version>.tar.gz` and `checksums.txt` (the
+  verifier's temporary listings live in a `mktemp` directory, never in
+  `dist/`).
+
+**`publish` — Publish GitHub release** (`contents: write`, `needs: build`):
+
+- never checks out the repository and never executes repository code, so the
+  write token is never exposed to repository content;
+- re-validates the dispatch inputs and checks they match the build outputs;
+- downloads the artifact and requires exactly the two contract assets;
+- re-reads the tag through the GitHub API and refuses to publish unless it
+  still points at the exact commit SHA the build verified — a tag moved
+  between build and publish aborts the run;
+- refuses to overwrite: if a release already exists for the tag, the job
+  fails;
+- really verifies the digest of the downloaded archive
+  (`sha256sum -c checksums.txt`) and re-checks that the archive carries an
+  Apache-2.0 `LICENSE` at its root — no publication without it;
+- creates the release with `gh release create --verify-tag`, attaching
+  exactly `mistral-review-workflow_<version>.tar.gz` and `checksums.txt`,
+  which is what the CLI downloads.
+
+## Archive layout
+
+The archive extracts **without a wrapping directory**. All files sit at the
+archive root:
+
+```text
+mistral.json                  # App manifest (no deployment key)
+README.md
+AGENTS.md
+LICENSE                       # Apache-2.0 license text
+NOTICE                        # Attribution notices (if applicable)
+package.json
+pyproject.toml
+uv.lock
+bun.lock
+nx.json
+bunfig.toml
+.env.example
+.gitignore
+.gitattributes
+.dockerignore
+apps/
+  worker/
+    pyproject.toml
+    project.json
+    src/worker/...
+    tests/...
+packages/
+  py/
+    env/...
+    utils/...
+prompts/
+  review.md
+  security.md
+deploy/
+  docker/
+    Dockerfile.worker
+    worker-packages/install.sh
+tools/
+  uv.sh
+  install.sh
+  lib.sh
+  normalise-lockfiles.sh
+  release.py
+  test_release.py
+  test_workflow.py
+  verify-archive.sh           # shared archive contract verification (CI + release)
+  verify-release-tag.sh       # shared release-tag verification (release)
+  run-worker-tests.sh         # shared worker test entrypoint (CI + release)
+docs/
+  release-contract.md
+  setup-journey.md
+  setup-limitations.md
+```
+
+### Hard rules
+
+1. **`mistral.json` must be at the archive root.** The Mistral CLI reads it
+   from the repository root. A wrapping directory breaks `mistral apps deploy`.
+2. **`mistral.json` must not contain a `deployment` key.** Each user
+   creates their own target on first deploy. Shipping a maintainer's
+   `organizationId` or `workspaceId` would direct deployments to the wrong
+   Mistral workspace. The packaging script refuses to build an archive whose
+   manifest carries a `deployment` key in any form — populated, partial, or
+   empty.
+3. **`checksums.txt` is an external asset**, not a file inside the archive.
+   It contains one line in `sha256sum` format:
+   `<sha256-of-archive>  mistral-review-workflow_X.Y.Z.tar.gz` (two spaces
+   between digest and filename). The consumer downloads it separately and
+   verifies the archive against it before extraction.
+4. **Only whitelisted files are archived.** `tools/release.py` builds the
+   archive from an explicit whitelist of runtime files and directories.
+   Credential files (`.env`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`,
+   `id_ed25519`), build artifacts (`__pycache__`, `*.pyc`, `node_modules`,
+   `.venv`, `dist`), and VCS directories (`.git`) are excluded. File contents
+   are scanned for secret patterns (PEM headers, common token formats).
+5. **Symlinks inside whitelisted paths are refused** before any file content
+   is read. A symlink could point outside the source tree or to credential
+   material; `is_file()` follows it transparently, so the packaging script
+   checks `is_symlink()` first and aborts.
+6. **Version format is `X.Y.Z`**, validated against `^\d+\.\d+\.\d+$`.
+7. **No publication without an Apache-2.0 LICENSE.** When the source tree
+   carries a `LICENSE`, it must sit at the archive root and be the Apache-2.0
+   text. The release build runs the shared verifier with `--require-license`,
+   and the publish job re-checks the downloaded archive before creating the
+   release — an archive without an Apache-2.0 `LICENSE` at its root is never
+   published.
+
+## Packaging script
+
+`tools/release.py` is a Python stdlib-only script (no third-party
+dependencies).
+
+### `python3 tools/release.py create`
+
+Builds a release archive from the repository root.
+
+```bash
+python3 tools/release.py create --version 0.1.0 --out dist/
+# -> dist/mistral-review-workflow_0.1.0.tar.gz
+# -> dist/checksums.txt
+```
+
+- `--source` (default `.`): source root directory.
+- `--out` (default `dist`): output directory.
+- `--version` (required): release version in `X.Y.Z` format.
+
+The script refuses to proceed if `mistral.json` is missing, carries a
+`deployment` key (in any form), has `kind` other than `"app"`, if any
+whitelisted path is a symlink, or if any whitelisted file contains
+credential material or secret patterns.
+
+### `python3 tools/release.py verify`
+
+Validates an existing archive against the contract.
+
+```bash
+python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
+# -> OK: dist/mistral-review-workflow_0.1.0.tar.gz
+```
+
+Checks: `mistral.json` at root with `kind: "app"` and no `deployment` key,
+no denied files, no path traversal entries, no duplicate entries, no
+non-regular entries (symlinks, devices, …), and — when `checksums.txt` sits
+next to the archive — that the recorded SHA256 matches.
+
+### Shared verification scripts
+
+Three bash entrypoints keep CI and the release workflow identical, so the
+checks cannot drift between the two pipelines:
+
+- `tools/verify-archive.sh --archive <archive> [--checksums <file>]
+  [--source <dir>] [--require-license]` verifies a built archive against the
+  contract: `release.py verify`, root manifest, no wrapping directory, no
+  `deployment` block, no denied files, external well-formed `checksums.txt`
+  with the digest actually verified (`sha256sum -c`, or `shasum -a 256 -c`
+  where coreutils is absent), and the LICENSE rules — when the source tree
+  has a `LICENSE` it must sit at the archive root and be the Apache-2.0 text;
+  `--require-license` makes an Apache-2.0 LICENSE mandatory (the publication
+  gate). Temporary listings and extracts go to a `mktemp` directory, never
+  next to the archive, so only the archive and `checksums.txt` remain to
+  upload.
+- `tools/verify-release-tag.sh <version>`, run from a full-history checkout
+  of `main`, checks that `v<version>` exists on `origin` and resolves to a
+  commit on `main`'s history, and prints the exact commit SHA on stdout (logs
+  go to stderr) so the caller can check out that precise detached commit.
+- `tools/run-worker-tests.sh` runs the worker test suite exactly as CI does:
+  uv Python setup, frozen workspace sync, then pytest over
+  `apps/worker/tests`, `packages/py/env/tests` and `packages/py/utils/tests`
+  with the contract environment.
+
+### Tests
+
+```bash
+python3 -m unittest tools.test_release -v     # unit tests (stdlib unittest)
+bash tests/regression/archive-contract.sh      # end-to-end regression suite
+bash tests/regression/verify-archive.sh        # shared verifier scenarios
+bash tests/regression/release-tag.sh           # tag verification Git scenarios
+TEST_VERSION=2.0.0 bash tests/regression/archive-contract.sh  # specific version
+```
+
+The regression suite defaults to version `1.2.3` (not `0.1.0`) so it
+provably does not depend on a frozen version. CI sets `TEST_VERSION` from
+the run identifiers; the release workflow sets it from the tag version.
+`tests/regression/verify-archive.sh` builds throwaway source trees and
+archives, and `tests/regression/release-tag.sh` builds throwaway remotes and
+clones — both under a `mktemp` directory, so the real repository and its refs
+are never touched.
+
+## Environment variable contract
+
+The worker reads its configuration from the following environment variables.
+These names are **preserved** from the runtime and must not be renamed:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TRIGGER_EVENTS` | `issue_comment` | Enabled GitHub events (CSV). `pull_request` is opt-in. |
+| `TRIGGER_ACTIONS` | `created` | Enabled GitHub actions (CSV) |
+| `ALLOWED_REPOSITORIES` | `(empty = refuse all)` | CSV allowlist of `owner/repo`. **Fails closed when empty.** |
+| `ALLOWED_TRIGGER_AUTHORS` | `(empty = refuse all)` | CSV allowlist of GitHub logins. **Fails closed when empty.** |
+| `TRIGGER_KEYWORD` | `@mistral-review` | Required mention in issue comments, matched as a standalone token |
+| `MISTRAL_MODEL` | `mistral-5-flash` | Model used for analysis |
+| `MISTRAL_REASONING_EFFORT` | `max` | Reasoning effort level |
+| `REVIEW_MODE` | `general` | `general` or `security` |
+| `POST_INLINE_COMMENTS` | `true` | Post inline PR comments |
+| `POST_SUMMARY` | `true` | Post summary comment |
+| `REVIEW_PROMPT_PATH` | `prompts/review.md` | General review prompt |
+| `SECURITY_PROMPT_PATH` | `prompts/security.md` | Security review prompt |
+| `MAX_CHANGED_FILES` | `300` | Max files collected from the diff |
+| `MAX_CONTEXT_FILES` | `100` | Max files whose content is fetched |
+| `MAX_FILE_CHARS` | `200000` | Max chars per file content |
+| `MAX_DIFF_CHARS` | `1000000` | Max total context chars |
+| `MAX_FINDINGS` | `100` | Max findings published |
+| `GITHUB_APP_ID` | (required) | GitHub App numeric ID (workspace secret) |
+| `GITHUB_APP_PRIVATE_KEY` | (required) | PEM content (workspace secret) |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | `(unset)` | Local PEM file path (alternative) |
+| `GITHUB_APP_BOT_LOGIN` | `mistral-review[bot]` | Bot login for mention detection |
+| `GITHUB_API_BASE` | `https://api.github.com` | GitHub API base URL |
+
+### Safe defaults
+
+- **Fail closed on allowlists.** `ALLOWED_REPOSITORIES` and
+  `ALLOWED_TRIGGER_AUTHORS` default to empty, which refuses every event.
+  They must be set explicitly before the worker will process anything.
+  The wildcard `*` is accepted as an explicit opt-out.
+- **Mentions only by default.** `TRIGGER_EVENTS` defaults to
+  `issue_comment` and `TRIGGER_ACTIONS` to `created`. `pull_request` events
+  (`opened`, `reopened`, `synchronize`) are opt-in via `TRIGGER_EVENTS`.
+- **Keyword required, matched as a standalone token.** `TRIGGER_KEYWORD`
+  defaults to `@mistral-review`; a comment that does not contain the keyword
+  as a standalone token is ignored. The match uses word-boundary semantics:
+  `@bot` does not fire on `@bot-other` or `@bot2`, and `x@bot` does not
+  match either. Setting it to `*` disables the keyword filter (explicit
+  opt-out).
+- **Anti-loop.** Events and comments authored by the GitHub App itself are
+  always ignored, regardless of configuration.
+- **The webhook secret is never bound to the worker.** It is used only by
+  GitHub and the Mistral webhook for signature verification.

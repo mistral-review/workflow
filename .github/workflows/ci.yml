@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Release archive contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.14'
+      - name: Compute test version from run identifiers
+        id: version
+        run: |
+          # Generate a unique X.Y.Z test version from the run number so the
+          # pipeline provably does not freeze a hardcoded version. The version
+          # is centralized here and propagated to packaging, artifact name,
+          # grep patterns, controls and the regression suite.
+          VERSION="0.0.${{ github.run_number }}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Test version: ${VERSION}"
+      - name: Packaging script unit tests
+        run: python3 -m unittest tools.test_release -v
+      - name: Create archive
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 tools/release.py create --version "$VERSION" --out dist/
+      - name: Verify archive contract
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Shared verification script, also used by the release workflow:
+          # manifest at root, no wrapping directory, no deployment block, no
+          # denied files, external well-formed checksums.txt with the digest
+          # actually verified, LICENSE at root when present.
+          bash tools/verify-archive.sh \
+            --archive "dist/mistral-review-workflow_${VERSION}.tar.gz" \
+            --checksums dist/checksums.txt \
+            --source .
+      - name: Regression tests
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          export TEST_VERSION="$VERSION"
+          bash tests/regression/archive-contract.sh
+          bash tests/regression/verify-archive.sh
+          bash tests/regression/release-tag.sh
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mistral-review-workflow-${{ steps.version.outputs.version }}
+          # Only the archive and checksums.txt: the verifier's temporary
+          # listings live in a mktemp directory, never in dist/.
+          path: |
+            dist/mistral-review-workflow_${{ steps.version.outputs.version }}.tar.gz
+            dist/checksums.txt
+
+  python:
+    name: Worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: '0.13.7'
+      - name: Run worker tests
+        # Shared entrypoint, also used by the release workflow.
+        run: bash tools/run-worker-tests.sh

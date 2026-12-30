@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest an improvement or a new capability for the workflow
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Describe the problem first, then the idea.
+        Security vulnerabilities must use GitHub Private Vulnerability Reporting:
+        https://github.com/mistral-review/workflow/security/advisories/new instead of
+        this public issue. Never include credentials, tokens, personal data, or
+        other sensitive information here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to achieve, and what blocks you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like this to work?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches you considered, and why this one fits better.
