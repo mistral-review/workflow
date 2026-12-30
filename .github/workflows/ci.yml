@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    name: Release archive contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Packaging script unit tests
+        run: python3 -m unittest tools.test_release -v
+      - name: Create archive
+        run: python3 tools/release.py create --version 0.1.0 --out dist/
+      - name: Verify archive
+        run: python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
+      - name: Check mistral.json at root
+        run: tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -qx 'mistral.json'
+      - name: Check no wrapping directory
+        run: |
+          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -q '^mistral-review-workflow/'; then
+            echo "Archive has a wrapping directory" >&2
+            exit 1
+          fi
+      - name: Check no deployment block in mistral.json
+        run: |
+          if tar -xzf dist/mistral-review-workflow_0.1.0.tar.gz -O mistral.json | grep -q '"deployment"'; then
+            echo "mistral.json contains a deployment block" >&2
+            exit 1
+          fi
+      - name: Check no denied files
+        run: |
+          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -E '(^|/)\.env$|\.pem$|\.key$|(^|/)\.setup/|(^|/)node_modules/|(^|/)\.git/'; then
+            echo "Denied file found in archive" >&2
+            exit 1
+          fi
+      - name: Check checksums.txt is external and well-formed
+        run: |
+          test -f dist/checksums.txt
+          grep -qE '^[0-9a-f]{64}  mistral-review-workflow_0\.1\.0\.tar\.gz$' dist/checksums.txt
+          if tar -tzf dist/mistral-review-workflow_0.1.0.tar.gz | grep -qx 'checksums.txt'; then
+            echo "checksums.txt must be external, not inside the archive" >&2
+            exit 1
+          fi
+      - name: Regression tests
+        run: bash tests/regression/archive-contract.sh
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: mistral-review-workflow-0.1.0
+          path: dist/
+
+  python:
+    name: Worker tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: '0.13.7'
+      - name: Set up Python
+        run: uv python install 3.14
+      - name: Install dependencies
+        run: bash tools/uv.sh sync --all-packages --frozen
+      - name: Run worker tests
+        run: |
+          env RUN_PG_CONTRACT= MISTRAL_SECRETS_ENABLED=false MISTRAL_SDK_TELEMETRY=false TEMPORAL_PAYLOAD_ENCRYPTION=null \
+            bash tools/uv.sh run --no-sync pytest -o asyncio_mode=auto apps/worker/tests packages/py/env/tests packages/py/utils/tests

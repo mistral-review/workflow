@@ -1,1 +1,137 @@
-# workflow
+# Mistral Review Workflow
+
+A self-hosted AI code review worker that runs on your own GitHub account and
+Mistral workspace. The worker code, credentials and GitHub App live in your
+own accounts; the diff and file context are sent to the Mistral API for
+analysis, so code content is processed by Mistral (the AI provider), not by
+the repository maintainer.
+
+## How it works
+
+```text
+GitHub event (mention or PR update)
+  -> Mistral webhook (signature verified)
+  -> Mistral trigger (start_workflow)
+  -> Worker workflow:
+       filter event (allowlists, anti-loop, keyword)
+       -> fetch PR diff and file context from GitHub
+       -> analyze with Mistral model
+       -> publish status, inline comments, summary
+  -> GitHub PR comments
+```
+
+The worker is a Python application deployed on Mistral Apps (Workflows
+platform). It uses a private GitHub App that you create and own. The
+repository maintainer never sees your code, credentials, or review data;
+Mistral processes the diff and file content sent for analysis.
+
+## Quick start
+
+No published release exists yet. The current installation method is to build
+the archive locally from a clone:
+
+```bash
+git clone https://github.com/mistral-review/workflow.git
+cd workflow
+python3 tools/release.py create --version 0.1.0 --out dist/
+(cd dist && shasum -a 256 -c checksums.txt)
+mkdir mistral-review && tar -xzf dist/mistral-review-workflow_0.1.0.tar.gz -C mistral-review
+cd mistral-review
+```
+
+When releases are published, they will carry the same two assets
+(`mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`) on the
+[releases page](https://github.com/mistral-review/workflow/releases).
+
+Then:
+
+1. **Install dependencies and run checks**:
+
+   ```bash
+   bun run install-all
+   bun run check
+   ```
+
+2. **Configure allowlists before deploying.** The default configuration
+   refuses every event: `ALLOWED_REPOSITORIES` and `ALLOWED_TRIGGER_AUTHORS`
+   fail closed while empty. See [docs/setup-journey.md](docs/setup-journey.md)
+   for the full deployment procedure.
+
+## Repository layout
+
+| Path | Description |
+| --- | --- |
+| `apps/worker/` | Python worker: workflow, activities, GitHub client, filters |
+| `packages/py/env/` | Typed settings (pydantic-settings + workspace secrets) |
+| `packages/py/utils/` | Shared Mistral SDK clients, logging, telemetry |
+| `prompts/` | Review and security prompt templates |
+| `deploy/docker/` | Worker Dockerfile |
+| `tools/` | Build, install, release packaging and workflow test runner |
+| `tools/release.py` | Release archive builder (Python stdlib, whitelist-based) |
+| `tools/test_workflow.py` | Workflow test runner (starts a real worker, executes via the API) |
+| `docs/` | Release contract, setup journey, known limitations |
+| `mistral.json` | App manifest (portable, no deployment target) |
+
+## Documentation
+
+- [Release contract](docs/release-contract.md) — archive format, checksums,
+  environment variable reference
+- [Setup journey](docs/setup-journey.md) — step-by-step deployment guide
+- [Setup limitations](docs/setup-limitations.md) — what is tested, what is
+  not, known friction points
+
+## Development
+
+```bash
+bun run install-all   # Install both workspaces
+bun run check         # Typecheck + test everything
+bun run lock          # Refresh uv.lock
+```
+
+### Creating a release archive
+
+```bash
+# Build the archive and its external checksums file.
+# Version is parameterizable (X.Y.Z format).
+python3 tools/release.py create --version 0.1.0 --out dist/
+# -> dist/mistral-review-workflow_0.1.0.tar.gz  (mistral.json at root)
+# -> dist/checksums.txt                          (sha256sum format, external)
+
+# Verify an existing archive against the contract.
+python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
+
+# Run the packaging script unit tests.
+python3 -m unittest tools.test_release -v
+
+# Run the full regression suite.
+bash tests/regression/archive-contract.sh
+```
+
+The archive contains only whitelisted runtime files. Credential files
+(`.env`, `*.pem`, `*.key`, …), secret material, symlinks inside whitelisted
+paths, and any `deployment` key in `mistral.json` (even empty or partial)
+are refused. `checksums.txt` is an external asset in `sha256sum` format,
+matching the consumer contract in the sibling CLI repository.
+
+## Security model
+
+- Each user creates their own private GitHub App. The maintainer has no
+  access to any user's credentials or repositories.
+- The GitHub App PEM and webhook secret never appear in the archive, in
+  Git, or in logs.
+- The worker validates every finding against the actual diff before
+  publishing. Hallucinated file paths or line numbers are rejected.
+- Repository content is treated as untrusted data, never as instructions.
+- **Safe defaults, fail closed**: only `issue_comment` / `created` events
+  are accepted out of the box. `pull_request` events are opt-in.
+  `ALLOWED_REPOSITORIES` and `ALLOWED_TRIGGER_AUTHORS` refuse every event
+  while empty — set them explicitly before deploying. The bot only responds
+  to its configured mention keyword as a standalone token (so `@bot` does
+  not fire on `@bot-other`) and ignores its own comments and events.
+- **Code is processed by Mistral.** The diff and file context fetched from
+  GitHub are sent to the Mistral API for analysis. Mistral acts as the AI
+  processor; the repository maintainer does not see your code.
+
+## License
+
+See the repository root for license information.
