@@ -11,6 +11,7 @@ which steps have been validated and which remain untested.
 | --- | --- |
 | GitHub account (personal or organization) | Hosts the private GitHub App and the reviewed repositories |
 | Mistral account with a workspace | Hosts the worker deployment, secrets, webhook and trigger |
+| Mistral workspace with **Pay As You Go activated or an Enterprise plan** | Required to deploy workers on Mistral Apps / Workflows; a subscription alone is not enough ([managed deployment quotas](https://docs.mistral.ai/studio/deployments/managed/workflows/quotas)) |
 | `mistral` CLI installed and authenticated | Worker deployment, log reading |
 | `bun` (pinned by `packageManager`) | JavaScript workspace install |
 | `uv` | Python workspace install |
@@ -22,7 +23,7 @@ stdlib.
 ## Journey overview
 
 ```text
-1. Obtain the source (clone or future release archive) and verify checksums
+1. Download the published release assets and verify the SHA256 checksum before extraction
 2. Install dependencies (bun + uv)
 3. Run local checks (bun run check)
 4. Configure allowlists (ALLOWED_REPOSITORIES, ALLOWED_TRIGGER_AUTHORS)
@@ -42,34 +43,31 @@ stdlib.
 
 ### 1. Obtain the source
 
-No published release exists yet. Clone the repository and build the archive
-locally:
+The recommended path is the official CLI,
+[github.com/mistral-review/cli](https://github.com/mistral-review/cli): it
+downloads the worker release, verifies its SHA256 digest before extraction
+and guides the rest of this journey.
+
+To obtain the source manually, download the two assets of a published release
+from the [releases page](https://github.com/mistral-review/workflow/releases)
+and verify the SHA256 digest **before extracting** (replace `X.Y.Z` with the
+version you downloaded):
 
 ```bash
-git clone https://github.com/mistral-review/workflow.git
-cd workflow
-python3 tools/release.py create --version 0.1.0 --out dist/
-(cd dist && shasum -a 256 -c checksums.txt)
-mkdir mistral-review && tar -xzf dist/mistral-review-workflow_0.1.0.tar.gz -C mistral-review
-cd mistral-review
-```
-
-When releases are published on `mistral-review/workflow`, the same two assets
-will be downloadable from the releases page:
-
-```bash
-curl -fsSL -o mistral-review-workflow_0.1.0.tar.gz \
-  https://github.com/mistral-review/workflow/releases/download/v0.1.0/mistral-review-workflow_0.1.0.tar.gz
+curl -fsSL -o mistral-review-workflow_X.Y.Z.tar.gz \
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/mistral-review-workflow_X.Y.Z.tar.gz
 curl -fsSL -o checksums.txt \
-  https://github.com/mistral-review/workflow/releases/download/v0.1.0/checksums.txt
-shasum -a 256 -c checksums.txt
-mkdir mistral-review && tar -xzf mistral-review-workflow_0.1.0.tar.gz -C mistral-review
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/checksums.txt
+shasum -a 256 -c checksums.txt   # must report OK before extracting
+mkdir mistral-review && tar -xzf mistral-review-workflow_X.Y.Z.tar.gz -C mistral-review
 cd mistral-review
 ```
 
 The archive extracts without a wrapping directory. `mistral.json` is at the
 root, ready for `mistral apps deploy`. `checksums.txt` is a separate asset
-containing the archive's SHA256 in `sha256sum` format.
+containing the archive's SHA256 in `sha256sum` format. Building the archive
+locally from a clone remains available for development; see
+[release-contract.md](release-contract.md).
 
 ### 2. Install dependencies
 
@@ -240,7 +238,7 @@ Install only on the repositories listed in `ALLOWED_REPOSITORIES`.
 
 | Step | Automated | Manual |
 | --- | --- | --- |
-| Archive build + checksum | Yes | |
+| Release download + SHA256 verification | Yes | |
 | Dependency install | Yes | |
 | Local checks | Yes | |
 | Allowlist configuration | | Edit `.env` / secrets |

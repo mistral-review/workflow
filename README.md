@@ -27,21 +27,34 @@ Mistral processes the diff and file content sent for analysis.
 
 ## Quick start
 
-No published release exists yet. The current installation method is to build
-the archive locally from a clone:
+**Prerequisites**: a GitHub account and a Mistral workspace with **Pay As You
+Go activated or an Enterprise plan** — a subscription alone is not enough to
+deploy workers (see
+[Managed deployment quotas](https://docs.mistral.ai/studio/deployments/managed/workflows/quotas)).
+
+The recommended installation path is the official CLI,
+[github.com/mistral-review/cli](https://github.com/mistral-review/cli): it
+downloads the worker release, verifies its SHA256 digest before extraction
+and guides the provisioning. See its README for installation.
+
+To install manually, download the two assets of a published release
+(`mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`) from the
+[releases page](https://github.com/mistral-review/workflow/releases) and
+verify the SHA256 digest **before extracting** (replace `X.Y.Z` with the
+version you downloaded):
 
 ```bash
-git clone https://github.com/mistral-review/workflow.git
-cd workflow
-python3 tools/release.py create --version 0.1.0 --out dist/
-(cd dist && shasum -a 256 -c checksums.txt)
-mkdir mistral-review && tar -xzf dist/mistral-review-workflow_0.1.0.tar.gz -C mistral-review
+curl -fsSL -o mistral-review-workflow_X.Y.Z.tar.gz \
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/mistral-review-workflow_X.Y.Z.tar.gz
+curl -fsSL -o checksums.txt \
+  https://github.com/mistral-review/workflow/releases/download/vX.Y.Z/checksums.txt
+shasum -a 256 -c checksums.txt   # must report OK before extracting
+mkdir mistral-review && tar -xzf mistral-review-workflow_X.Y.Z.tar.gz -C mistral-review
 cd mistral-review
 ```
 
-When releases are published, they will carry the same two assets
-(`mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`) on the
-[releases page](https://github.com/mistral-review/workflow/releases).
+Building the archive locally from a clone remains available for development
+(see [Creating a release archive](#creating-a-release-archive)).
 
 Then:
 
