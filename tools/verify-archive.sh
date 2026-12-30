@@ -46,7 +46,10 @@ done
 [ -f "$ARCHIVE" ] || fail "archive not found: $ARCHIVE"
 
 ARCHIVE_DIR="$(cd "$(dirname "$ARCHIVE")" && pwd)"
-ARCHIVE_NAME="$(basename "$ARCHIVE")"
+# Parameter expansion, not $(basename ...): command substitution strips
+# trailing newlines, which would validate a different name than the real
+# file's and let a newline-carrying name through.
+ARCHIVE_NAME="${ARCHIVE##*/}"
 CHECKSUMS="${CHECKSUMS:-$ARCHIVE_DIR/checksums.txt}"
 
 # Derive the version from the archive name and validate it strictly.
@@ -56,7 +59,9 @@ case "$ARCHIVE_NAME" in
 esac
 VERSION="${ARCHIVE_NAME#mistral-review-workflow_}"
 VERSION="${VERSION%.tar.gz}"
-grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$VERSION" \
+# Full-string match, as in verify-release-tag.sh: a grep on a here-string
+# would accept any one valid line of a multiline value.
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || fail "archive name does not carry a strict X.Y.Z version: $ARCHIVE_NAME"
 
 WORK="$(mktemp -d)"

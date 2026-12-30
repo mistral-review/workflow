@@ -108,6 +108,25 @@ class TestVersionValidation(unittest.TestCase):
             with self.assertRaises(release.ReleaseError, msg=version):
                 release._validate_version(version)
 
+    def test_multiline_versions_are_refused(self) -> None:
+        # A line-anchored match would accept any one valid line among several.
+        for version in ("1.2.3\n4.5.6", "junk\n1.2.3", "1.2.3\njunk"):
+            with self.assertRaises(release.ReleaseError, msg=repr(version)):
+                release._validate_version(version)
+
+    def test_trailing_newline_is_refused(self) -> None:
+        # A ``$`` anchor matches before a single trailing newline; the
+        # full-string match must refuse it.
+        for version in ("1.2.3\n", "1.2.3\n\n", "1.2.3\r\n"):
+            with self.assertRaises(release.ReleaseError, msg=repr(version)):
+                release._validate_version(version)
+
+    def test_non_ascii_digits_are_refused(self) -> None:
+        # ``\d`` matches Unicode digits; the contract is strict ASCII [0-9].
+        for version in ("١.٢.٣", "１.2.3", "1.２.3"):
+            with self.assertRaises(release.ReleaseError, msg=repr(version)):
+                release._validate_version(version)
+
 
 class TestCollectFiles(unittest.TestCase):
     def test_whitelist_includes_runtime_files(self) -> None:
@@ -413,6 +432,26 @@ class TestVerifyArchive(unittest.TestCase):
                     tar.addfile(info, io.BytesIO(data))
             with self.assertRaises(release.ReleaseError):
                 release.verify_archive(archive)
+
+    def test_verify_refuses_newline_carrying_archive_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            out = tmp_path / "dist"
+            archive = release.create_archive(src, out, "0.1.0")
+            # Renamed into a directory without checksums.txt, so the version
+            # derived from the archive name is the only gate under test.
+            sneaky_dir = tmp_path / "sneaky"
+            sneaky_dir.mkdir()
+            for name in (
+                "mistral-review-workflow_0.1.0\n.tar.gz",
+                "mistral-review-workflow_0.1.0\n9.9.9.tar.gz",
+                "mistral-review-workflow_0.1.0.tar.gz\n",
+            ):
+                sneaky = sneaky_dir / name
+                sneaky.write_bytes(archive.read_bytes())
+                with self.assertRaises(release.ReleaseError, msg=repr(name)):
+                    release.verify_archive(sneaky)
 
 
 class TestCli(unittest.TestCase):

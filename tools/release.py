@@ -12,7 +12,9 @@ Release contract (mirrors the consumer in the sibling CLI repository,
 
       <sha256-of-archive>  mistral-review-workflow_X.Y.Z.tar.gz
 
-- Version: ``X.Y.Z``, validated against ``^\\d+\\.\\d+\\.\\d+$``.
+- Version: ``X.Y.Z``, validated with a strict ASCII full-string match
+  (``[0-9]+\\.[0-9]+\\.[0-9]+`` via ``fullmatch``): Unicode digits and
+  embedded or trailing newlines are refused.
 
 Only whitelisted runtime files are archived. Credential-like files and
 secret material are refused. Usage::
@@ -32,7 +34,10 @@ import sys
 import tarfile
 from pathlib import Path, PurePosixPath
 
-VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+# Strict ASCII full-string match: ``\d`` would accept Unicode digits and a
+# ``$`` anchor matches before a single trailing newline, so the pattern is
+# unanchored [0-9] and validated with fullmatch() instead.
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 ASSET_PREFIX = "mistral-review-workflow_"
 CHECKSUMS_FILE = "checksums.txt"
 MANIFEST_FILE = "mistral.json"
@@ -125,7 +130,7 @@ class ReleaseError(Exception):
 
 
 def _validate_version(version: str) -> str:
-    if not VERSION_PATTERN.match(version):
+    if not VERSION_PATTERN.fullmatch(version):
         raise ReleaseError(
             f"invalid version {version!r} (expected X.Y.Z, e.g. 0.1.0)"
         )

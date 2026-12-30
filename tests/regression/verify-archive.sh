@@ -218,5 +218,27 @@ expect_fail "missing archive file rejected" \
   --archive "$WORK/does-not-exist.tar.gz" --source "$SRC"
 expect_fail "unknown argument rejected" --bogus
 
+echo "== Scenario 11: newline-carrying archive names =="
+SRC="$WORK/src-newline"
+OUT="$WORK/out-newline"
+build_source "$SRC" "$APACHE_LICENSE"
+build_archive "$SRC" "$OUT" 11.0.0
+ARCHIVE="$OUT/mistral-review-workflow_11.0.0.tar.gz"
+# A grep on a here-string accepted any one valid line of a multiline
+# version, and $(basename ...) stripped a trailing newline from the name;
+# the full-string [[ =~ ]] match on the unmodified name must reject them all.
+for NAME in \
+  $'mistral-review-workflow_11.0.0\n9.9.9.tar.gz' \
+  $'mistral-review-workflow_11.0.0\n.tar.gz' \
+  $'mistral-review-workflow_11.0.0.tar.gz\n' \
+  $'mistral-review-workflow_11.0.0.tar.gz\n\n'
+do
+  cp "$ARCHIVE" "$WORK/$NAME"
+  expect_fail "newline-carrying archive name rejected" \
+    --archive "$WORK/$NAME" --source "$SRC"
+done
+expect_ok "normal version still accepted" \
+  --archive "$ARCHIVE" --checksums "$OUT/checksums.txt" --source "$SRC"
+
 echo ""
 echo "All verify-archive.sh scenarios passed."
