@@ -34,11 +34,16 @@ python3 "$ROOT/tools/release.py" verify --archive "$ARCHIVE" || fail "verify fai
 pass "archive verify OK"
 
 echo "== Test 5: mistral.json at archive root =="
-tar -tzf "$ARCHIVE" | grep -qx 'mistral.json' || fail "mistral.json not at root"
+# List the archive once into a file: piping tar into grep -q makes GNU tar
+# die on SIGPIPE (exit 2) when grep stops reading early, and pipefail turns
+# that into a spurious failure on Linux (macOS bsdtar exits 0).
+LISTING="$DIST/archive-contents.txt"
+tar -tzf "$ARCHIVE" > "$LISTING"
+grep -qx 'mistral.json' "$LISTING" || fail "mistral.json not at root"
 pass "mistral.json at root"
 
 echo "== Test 6: no wrapping directory =="
-if tar -tzf "$ARCHIVE" | grep -q '^mistral-review-workflow/'; then
+if grep -q '^mistral-review-workflow/' "$LISTING"; then
   fail "archive has wrapping directory"
 fi
 pass "no wrapping directory"
@@ -50,12 +55,12 @@ fi
 pass "no deployment block"
 
 echo "== Test 8: no denied files in archive =="
-DENIED=$(tar -tzf "$ARCHIVE" | grep -E '(^|/)\.env$|(^|/)\.env\.[^/]*$|\.pem$|\.key$|(^|/)\.setup/|(^|/)node_modules/|(^|/)\.git/|(^|/)__pycache__/|\.pyc$|(^|/)\.venv/' | grep -v '\.env\.example$' || true)
+DENIED=$(grep -E '(^|/)\.env$|(^|/)\.env\.[^/]*$|\.pem$|\.key$|(^|/)\.setup/|(^|/)node_modules/|(^|/)\.git/|(^|/)__pycache__/|\.pyc$|(^|/)\.venv/' "$LISTING" | grep -v '\.env\.example$' || true)
 [ -z "$DENIED" ] || fail "denied files found: $DENIED"
 pass "no denied files"
 
 echo "== Test 9: no checksums.txt inside the archive (it is external) =="
-if tar -tzf "$ARCHIVE" | grep -qx 'checksums.txt'; then
+if grep -qx 'checksums.txt' "$LISTING"; then
   fail "checksums.txt should be external, not inside the archive"
 fi
 pass "checksums.txt is external"
