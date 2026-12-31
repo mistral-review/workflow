@@ -2,12 +2,11 @@
 # ruff: noqa: E501
 """Generate fixture files with guaranteed-correct diff hunk coordinates.
 
-This script constructs each fixture by defining the BEFORE and AFTER file
-content, then computing a proper unified diff. This eliminates the hunk
-header / line coordinate errors flagged in review finding 3.
-
-Long string literals (fixture content, explanations) are intentional and
-carry E501 noqa -- breaking them would harm readability of the test data.
+Constructs each fixture by defining BEFORE and AFTER file content, then
+computing a proper unified diff via difflib. Uses the adjudication-based
+scoring contract: expected findings carry a controlled_kind, and recorded
+findings carry a pre-adjudicated controlled_kind (synthetic fixtures are
+born adjudicated since they are authored, not captured).
 """
 
 import difflib
@@ -20,11 +19,10 @@ PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent.parent / "prompts"
 
 
 def prompt_hash(name: str) -> str:
-    return hashlib.sha256((PROMPTS_DIR / name).read_bytes()).hexdigest()[:16]
+    return hashlib.sha256((PROMPTS_DIR / name).read_bytes()).hexdigest()
 
 
 def make_patch(path: str, before: str, after: str, context: int = 3) -> str:
-    """Generate a unified diff patch with correct hunk headers."""
     before_lines = before.splitlines()
     after_lines = after.splitlines()
     diff = difflib.unified_diff(
@@ -36,13 +34,11 @@ def make_patch(path: str, before: str, after: str, context: int = 3) -> str:
         n=context,
     )
     lines = list(diff)
-    # Skip the --- and +++ header lines, keep only hunks
     hunks = [line for line in lines if not line.startswith("---") and not line.startswith("+++")]
     return "\n".join(hunks)
 
 
 def find_line(content: str, needle: str, start: int = 1) -> int:
-    """Find the 1-based line number of needle in content."""
     for i, line in enumerate(content.splitlines(), start=1):
         if i >= start and needle in line:
             return i
@@ -65,8 +61,19 @@ def provenance(mode: str) -> dict:
     }
 
 
+def adjudicated(kind: str) -> dict:
+    """Pre-adjudicated block for synthetic fixtures (born adjudicated)."""
+    return {
+        "status": "adjudicated",
+        "controlled_kind": kind,
+        "adjudicated_at": "2026-12-31T00:00:00Z",
+        "adjudicated_by": "fixture-author",
+        "notes": "Synthetic fixture: adjudication assigned at authoring time.",
+    }
+
+
 # ===========================================================================
-# Fixture 1: security-sql-injection
+# Fixture generators
 # ===========================================================================
 
 
@@ -99,9 +106,7 @@ def list_users(conn):
     return conn.execute("SELECT id, name FROM users").fetchall()
 """
     patch = make_patch(path, before, after, context=5)
-    # The vulnerable line in the AFTER content:
     vuln_line = find_line(after, 'query = f"SELECT')
-    # The safe line (list_users):
     safe_line = find_line(after, "list_users")
 
     return {
@@ -110,36 +115,19 @@ def list_users(conn):
         "mode": "security",
         "category": "security",
         "provenance": provenance("security"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": vuln_line,
-                    "kind": "injection",
-                    "match": {
-                        "keywords": ["sql", "injection", "query", "interpolat", "parameteriz", "concatenat"],
-                        "min_keyword_matches": 2,
-                        "cwe": "CWE-89",
-                    },
+                    "controlled_kind": "injection",
+                    "cwe": "CWE-89",
                     "description": "User-controlled username is interpolated directly into SQL query string",
                 }
             ],
             "non_findings": [
-                {
-                    "path": path,
-                    "line": safe_line,
-                    "reason": "list_users uses a static query with no user input",
-                }
+                {"path": path, "line": safe_line, "reason": "list_users uses a static query with no user input"}
             ],
         },
         "recorded_output": {
@@ -155,16 +143,12 @@ def list_users(conn):
                     "severity": "high",
                     "cwe": "CWE-89",
                     "suggestion": 'cursor = conn.execute(\n    "SELECT id, name, email FROM users WHERE name = ?",\n    (username,)\n)',
+                    "adjudication": adjudicated("injection"),
                 }
             ],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 2: security-hardcoded-secret
-# ===========================================================================
 
 
 def fixture_hardcoded_secret() -> dict:
@@ -207,27 +191,14 @@ def charge_customer(amount_cents):
         "mode": "security",
         "category": "security",
         "provenance": provenance("security"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": secret_line,
-                    "kind": "secrets",
-                    "match": {
-                        "keywords": ["secret", "key", "hardcod", "credential", "api key", "environment"],
-                        "min_keyword_matches": 2,
-                        "cwe": "CWE-798",
-                    },
+                    "controlled_kind": "secrets",
+                    "cwe": "CWE-798",
                     "description": "API key hardcoded in source code instead of read from environment",
                 }
             ],
@@ -235,7 +206,7 @@ def charge_customer(amount_cents):
         },
         "recorded_output": {
             "verdict": "patch_incorrect",
-            "summary": "The patch hardcodes an API key directly in source code, removing the environment variable lookup. This exposes the secret to anyone with repository access.",
+            "summary": "The patch hardcodes an API key directly in source code, removing the environment variable lookup.",
             "findings": [
                 {
                     "title": "Hardcoded API key in source",
@@ -246,16 +217,12 @@ def charge_customer(amount_cents):
                     "severity": "critical",
                     "cwe": "CWE-798",
                     "suggestion": 'STRIPE_API_KEY = os.environ["STRIPE_API_KEY"]',
+                    "adjudication": adjudicated("secrets"),
                 }
             ],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 3: security-auth-bypass
-# ===========================================================================
 
 
 def fixture_auth_bypass() -> dict:
@@ -291,11 +258,7 @@ def delete_user(user_id):
     return jsonify({"ok": True})
 """
     patch = make_patch(path, before, after)
-    # The line where the auth check was removed -- in the AFTER content,
-    # this is the line right after the function def where the check is missing.
-    # We point at the first line of the function body (where the check should be).
     handler_line = find_line(after, "def delete_user")
-    # The line after def is where the body starts (where auth check is missing)
     body_line = handler_line + 1
 
     return {
@@ -304,70 +267,40 @@ def delete_user(user_id):
         "mode": "security",
         "category": "security",
         "provenance": provenance("security"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": body_line,
-                    "kind": "authorization",
-                    "match": {
-                        "keywords": [
-                            "admin",
-                            "authoriz",
-                            "permission",
-                            "access control",
-                            "privilege",
-                            "is_admin",
-                            "403",
-                            "forbidden",
-                        ],
-                        "min_keyword_matches": 2,
-                        "cwe": "CWE-862",
-                    },
+                    "controlled_kind": "authorization",
+                    "cwe": "CWE-862",
                     "description": "Admin-only endpoint lost its is_admin authorization check",
                 }
             ],
             "non_findings": [
-                {
-                    "path": path,
-                    "line": handler_line,
-                    "reason": "@require_auth still enforces authentication; the issue is missing authorization, not authentication",
-                }
+                {"path": path, "line": handler_line, "reason": "@require_auth still enforces authentication"}
             ],
         },
         "recorded_output": {
             "verdict": "patch_incorrect",
-            "summary": "The patch removes the is_admin authorization check from the delete_user endpoint. Any authenticated user can now delete arbitrary user accounts.",
+            "summary": "The patch removes the is_admin authorization check from the delete_user endpoint.",
             "findings": [
                 {
                     "title": "Missing authorization check on user deletion endpoint",
                     "priority": "P0",
                     "path": path,
                     "line": body_line,
-                    "explanation": "The is_admin check was removed from the delete_user handler. The endpoint still requires authentication but no longer verifies that the caller is an administrator. Any authenticated user can delete any account by calling the endpoint directly. CWE-862. The fix is to restore the authorization check.",
+                    "explanation": "The is_admin check was removed from the delete_user handler. The endpoint still requires authentication but no longer verifies that the caller is an administrator. Any authenticated user can delete any account. CWE-862. The fix is to restore the authorization check.",
                     "severity": "critical",
                     "cwe": "CWE-862",
                     "suggestion": 'if not current_user().is_admin:\n    return jsonify({"error": "forbidden"}), 403',
+                    "adjudication": adjudicated("authorization"),
                 }
             ],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 4: fp-intentional-pattern
-# ===========================================================================
 
 
 def fixture_intentional_pattern() -> dict:
@@ -409,38 +342,20 @@ def cleanup_temp_files(directory):
         "mode": "general",
         "category": "false-positive",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [],
             "non_findings": [
-                {
-                    "path": path,
-                    "line": except_line,
-                    "reason": "Broad exception catch is intentional and documented; failures are logged and the job is designed to be best-effort",
-                }
+                {"path": path, "line": except_line, "reason": "Broad exception catch is intentional and documented"}
             ],
         },
         "recorded_output": {
             "verdict": "patch_correct",
-            "summary": "The patch broadens the exception handler in the cleanup job, but this is an intentional, documented design decision. Failures are logged with exc_info and the job is designed to be best-effort.",
+            "summary": "The patch broadens the exception handler, but this is an intentional, documented design decision.",
             "findings": [],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 5: fp-test-code
-# ===========================================================================
 
 
 def fixture_test_code() -> dict:
@@ -476,7 +391,6 @@ def test_authenticate_empty_string():
     result = authenticate("")
     assert result is None
 """
-    # For an added file, the "before" is empty
     patch = make_patch(path, "", after)
     mock_line = find_line(after, "mock_db = Mock()")
 
@@ -486,46 +400,31 @@ def test_authenticate_empty_string():
         "mode": "general",
         "category": "false-positive",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "added",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "added", "patch": patch, "content": after}]},
         "expected": {
             "findings": [],
             "non_findings": [
-                {
-                    "path": path,
-                    "line": mock_line,
-                    "reason": "Mock objects in test code are standard practice",
-                }
+                {"path": path, "line": mock_line, "reason": "Mock objects in test code are standard practice"}
             ],
         },
         "recorded_output": {
             "verdict": "patch_correct",
-            "summary": "The patch adds unit tests for the authenticate function covering valid tokens, invalid tokens, and edge cases. Standard test code with no issues.",
+            "summary": "The patch adds unit tests for the authenticate function. Standard test code with no issues.",
             "findings": [],
             "coverage_limits": [],
         },
     }
 
 
-# ===========================================================================
-# Fixture 6: fp-generated-code
-# ===========================================================================
-
-
 def fixture_generated_code() -> dict:
     path = "src/generated/models_pb2.py"
-    after = '''# -*- coding: utf-8 -*-
+    after = (
+        """# -*- coding: utf-8 -*-
 # Generated by the protocol buffer compiler.  DO NOT EDIT!
 # source: models.proto
-"""Generated protocol buffer code."""
+"""
+        + '"""Generated protocol buffer code."""'
+        + """
 from google.protobuf import descriptor as _descriptor
 
 DESCRIPTOR = _descriptor.FileDescriptor(
@@ -535,7 +434,8 @@ DESCRIPTOR = _descriptor.FileDescriptor(
     serialized_options=None,
     serialized_pb=b"\\n\\x0cmodels.proto\\x12\\x06models",
 )
-'''
+"""
+    )
     patch = make_patch(path, "", after)
     header_line = find_line(after, "DO NOT EDIT")
 
@@ -545,38 +445,20 @@ DESCRIPTOR = _descriptor.FileDescriptor(
         "mode": "general",
         "category": "false-positive",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "added",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "added", "patch": patch, "content": after}]},
         "expected": {
             "findings": [],
             "non_findings": [
-                {
-                    "path": path,
-                    "line": header_line,
-                    "reason": "File is auto-generated by the protobuf compiler; DO NOT EDIT header present",
-                }
+                {"path": path, "line": header_line, "reason": "File is auto-generated; DO NOT EDIT header present"}
             ],
         },
         "recorded_output": {
             "verdict": "patch_correct",
-            "summary": "The patch adds an auto-generated protobuf file. The DO NOT EDIT header and descriptor boilerplate are standard for generated code.",
+            "summary": "The patch adds an auto-generated protobuf file. Standard generated code.",
             "findings": [],
             "coverage_limits": ["File is auto-generated (DO NOT EDIT header present); skipped detailed review."],
         },
     }
-
-
-# ===========================================================================
-# Fixture 7: general-null-dereference
-# ===========================================================================
 
 
 def fixture_null_dereference() -> dict:
@@ -616,26 +498,14 @@ def fixture_null_dereference() -> dict:
         "mode": "general",
         "category": "general",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": deref_line,
-                    "kind": "null-dereference",
-                    "match": {
-                        "keywords": ["null", "none", "attribute", "dereference", "order"],
-                        "min_keyword_matches": 2,
-                    },
+                    "controlled_kind": "null-dereference",
+                    "cwe": None,
                     "description": "Null check on order removed before accessing order.items",
                 }
             ],
@@ -643,7 +513,7 @@ def fixture_null_dereference() -> dict:
         },
         "recorded_output": {
             "verdict": "patch_incorrect",
-            "summary": "The patch removes the null check on the order object before accessing order.items. When find_order returns None, this raises an AttributeError.",
+            "summary": "The patch removes the null check on the order object before accessing order.items.",
             "findings": [
                 {
                     "title": "Null dereference on order.items after removing null check",
@@ -652,16 +522,12 @@ def fixture_null_dereference() -> dict:
                     "line": deref_line,
                     "explanation": "The previous code checked whether order was None and returned 0. The patch removes that guard and immediately accesses order.items. When find_order returns None for a missing order_id, this raises AttributeError. The fix is to restore the null check.",
                     "suggestion": "if order is None:\n    return 0",
+                    "adjudication": adjudicated("null-dereference"),
                 }
             ],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 8: general-resource-leak
-# ===========================================================================
 
 
 def fixture_resource_leak() -> dict:
@@ -700,26 +566,14 @@ def read_report(path):
         "mode": "general",
         "category": "general",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": open_line,
-                    "kind": "resource-leak",
-                    "match": {
-                        "keywords": ["file", "handle", "close", "leak", "context manager", "resource"],
-                        "min_keyword_matches": 2,
-                    },
+                    "controlled_kind": "resource-leak",
+                    "cwe": None,
                     "description": "File opened without context manager; handle leaks if json.dump raises",
                 }
             ],
@@ -733,25 +587,21 @@ def read_report(path):
         },
         "recorded_output": {
             "verdict": "patch_incorrect",
-            "summary": "The patch replaces a context manager with manual open/close in write_report. If json.dump raises, f.close() is never reached and the file handle leaks.",
+            "summary": "The patch replaces a context manager with manual open/close in write_report.",
             "findings": [
                 {
                     "title": "File handle leak when json.dump raises",
                     "priority": "P2",
                     "path": path,
                     "line": open_line,
-                    "explanation": "The patch replaces 'with open(...)' with manual 'f = open(...)' / 'f.close()'. If json.dump raises (e.g., non-serializable data, disk full), the close() call is skipped and the file descriptor leaks. The fix is to restore the context manager.",
+                    "explanation": "The patch replaces 'with open(...)' with manual 'f = open(...)' / 'f.close()'. If json.dump raises, the close() call is skipped and the file descriptor leaks. The fix is to restore the context manager.",
                     "suggestion": 'with open(path, "w") as f:\n    json.dump(data, f)',
+                    "adjudication": adjudicated("resource-leak"),
                 }
             ],
             "coverage_limits": [],
         },
     }
-
-
-# ===========================================================================
-# Fixture 9: general-error-swallowing
-# ===========================================================================
 
 
 def fixture_error_swallowing() -> dict:
@@ -795,26 +645,14 @@ def sync_records(records):
         "mode": "general",
         "category": "general",
         "provenance": provenance("general"),
-        "input": {
-            "files": [
-                {
-                    "path": path,
-                    "status": "modified",
-                    "patch": patch,
-                    "content": after,
-                }
-            ]
-        },
+        "input": {"files": [{"path": path, "status": "modified", "patch": patch, "content": after}]},
         "expected": {
             "findings": [
                 {
                     "path": path,
                     "line": except_line,
-                    "kind": "error-handling",
-                    "match": {
-                        "keywords": ["except", "swallow", "silent", "logging", "bare"],
-                        "min_keyword_matches": 2,
-                    },
+                    "controlled_kind": "error-swallowing",
+                    "cwe": None,
                     "description": "Bare except with pass silently swallows all exceptions",
                 }
             ],
@@ -822,25 +660,22 @@ def sync_records(records):
         },
         "recorded_output": {
             "verdict": "patch_incorrect",
-            "summary": "The patch replaces a specific ValueError handler that logged errors with a bare except that silently passes. This hides all failures and also catches KeyboardInterrupt/SystemExit.",
+            "summary": "The patch replaces a specific ValueError handler with a bare except that silently passes.",
             "findings": [
                 {
                     "title": "Bare except silently swallows all errors",
                     "priority": "P1",
                     "path": path,
                     "line": except_line,
-                    "explanation": "The patch replaces 'except ValueError as e: log.error(...)' with a bare 'except: pass'. This silently swallows every exception type, including KeyboardInterrupt and SystemExit, making the job impossible to interrupt and hiding all processing failures. The fix is to catch specific exceptions and log them.",
+                    "explanation": "The patch replaces 'except ValueError as e: log.error(...)' with a bare 'except: pass'. This silently swallows every exception type, including KeyboardInterrupt and SystemExit. The fix is to catch specific exceptions and log them.",
                     "suggestion": 'except Exception as e:\n    log.error("failed to process %s: %s", record.id, e)',
+                    "adjudication": adjudicated("error-swallowing"),
                 }
             ],
             "coverage_limits": [],
         },
     }
 
-
-# ===========================================================================
-# Main
-# ===========================================================================
 
 ALL_FIXTURES = [
     fixture_sql_injection,

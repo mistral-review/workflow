@@ -1,13 +1,18 @@
 # Prompt Regression Corpus
 
 A versioned corpus of diff fixtures and a deterministic evaluation harness for
-the review prompts (`prompts/review.md` and `prompts/security.md`). The corpus
-measures whether a prompt edit improves relevance (expected findings matched)
-or increases noise (false positives) / silence (false negatives).
+the review prompts (`prompts/review.md` and `prompts/security.md`).
+
+> **Scoring model (Option B Simplified)**: Scoring is deterministic and
+> structural — exact file, RIGHT-side line, maintainer-adjudicated controlled
+> kind, and CWE when required. **No lexical/keyword/title/explanation
+> heuristics are used.** Titles and explanations remain visible for human
+> review but are NOT scored.
 
 > **Provenance warning**: All current fixtures use **synthetic** (authored)
-> recordings, not measured model outputs. Metrics reflect authored expectations,
-> not measured model behavior. See [Provenance](#provenance) below.
+> recordings. Metrics reflect authored expectations, not measured model
+> behavior. Real baseline capture via `--live` requires maintainer
+> authorization.
 
 ## Quick start
 
@@ -15,53 +20,110 @@ or increases noise (false positives) / silence (false negatives).
 # Run the harness (recorded mode -- deterministic, no API cost)
 bash tests/regression/prompts/run.sh
 
-# Validate diff coherence of all fixtures
+# Validate diff coherence
 bash tests/regression/prompts/run.sh --check-diffs
 
-# Compare against the committed baseline (relative regressions only)
+# Run contract tests
+python3 tests/regression/prompts/test_harness.py
+
+# Compare against baseline (relative regressions only)
 bash tests/regression/prompts/run.sh --compare tests/regression/prompts/baseline-report.json
 
-# Compare with strict perfect-score requirement
-bash tests/regression/prompts/run.sh --compare tests/regression/prompts/baseline-report.json --strict
+# Simulated mode with capture (no API cost)
+bash tests/regression/prompts/run.sh --simulated --capture-dir /tmp/captures
 
-# Regenerate the baseline after an intentional prompt change
-bash tests/regression/prompts/run.sh --write-baseline tests/regression/prompts/baseline-report.json
+# Replay saved captures
+bash tests/regression/prompts/run.sh --replay-dir /tmp/captures
 
-# Simulated mode: exercise the live code path with a simulated client (no API cost)
-bash tests/regression/prompts/run.sh --simulated
+# Adjudicate pending captures (interactive)
+bash tests/regression/prompts/run.sh --adjudicate /tmp/captures
 ```
 
-## How it works
+## Scoring contract
 
-Each fixture in `fixtures/` describes:
+### Structural matching (no lexical heuristics)
 
-1. **Input**: a set of changed files, each with a validated unified diff patch
-   and optional full content -- exactly what the worker sends to the model.
-2. **Expected findings**: locations (path + line + kind + match criteria) the
-   model **should** flag.
-3. **Expected non-findings**: locations the model **must NOT** flag
-   (false-positive traps).
-4. **Recorded output**: the model's structured response for this input.
-5. **Provenance**: metadata identifying whether the recording is synthetic
-   (authored) or measured (live API capture), with prompt hashes at recording
-   time for staleness detection.
+A recorded finding matches an expected finding when ALL of:
 
-The harness computes per-fixture and global metrics:
+1. **Path**: exact file path match
+2. **Line**: exact RIGHT-side diff line match
+3. **Controlled kind**: the maintainer-adjudicated `controlled_kind` equals
+   the expected `controlled_kind`
+4. **CWE**: when the expectation requires a CWE, the recorded finding's CWE
+   must match exactly
 
-| Metric | Meaning |
+One-to-one assignment: each recorded finding matches at most one expected
+finding. Every extra duplicate is a false positive. Every unmet expectation
+is a false negative.
+
+**Titles and explanations are NOT scored.** They remain visible for human
+review but have zero effect on metrics. This is verified by contract tests.
+
+### Adjudication workflow
+
+1. **Capture**: A live or simulated run saves a capture file. New captures
+   start with `adjudication_status: "pending"`.
+2. **Pending**: Pending captures produce **no relevance metric**. They are
+   excluded from TP/FP/FN counts and precision/recall/F1.
+3. **Adjudicate**: A maintainer runs `--adjudicate DIR` and assigns a
+   controlled kind (or "other") to each finding. Adjudication is stored
+   separately from the original model response.
+4. **Scored**: Adjudicated captures are included in relevance metrics.
+5. **Invalidation**: A new capture overwrites the previous one, resetting
+   adjudication to pending.
+
+### Controlled kinds
+
+| Kind | Description |
 | --- | --- |
-| **True positive (TP)** | Expected finding semantically matched by a recorded finding |
-| **False positive (FP)** | Recorded finding that matches no expected finding (includes non-finding violations) |
-| **False negative (FN)** | Expected finding with no semantically matching recorded finding |
-| **Precision** | TP / (TP + FP) |
-| **Recall** | TP / (TP + FN) |
-| **F1** | Harmonic mean of precision and recall |
+| `injection` | SQL/command/code injection |
+| `secrets` | Hardcoded credentials or secrets |
+| `authorization` | Missing or broken authorization |
+| `null-dereference` | Missing null/None check |
+| `resource-leak` | Unclosed file/handle/connection |
+| `error-swallowing` | Silent exception suppression |
+| `other` | No expected diagnosis matches |
+
+## Provenance contract
+
+### Capture provenance (used for scoring)
+
+Reports and replay use the provenance of the **capture actually evaluated**,
+never the fixture provenance. Each capture stores:
+
+| Field | Description |
+| --- | --- |
+| `type` | `synthetic`, `simulated`, or `measured` |
+| `captured_at` | UTC ISO 8601 timestamp |
+| `requested_model` | Model identifier sent in the API request |
+| `returned_model` | Model identifier returned by the API; `null` when the SDK doesn't supply it |
+| `prompt_sha256` | **Full** SHA-256 of prompt files used |
+| `input_sha256` | SHA-256 of fixture input content (diffs + content) |
+| `adjudication_status` | `pending` or `adjudicated` |
+
+### Hash divergence blocking
+
+- **Prompt hash divergence**: blocks replay and comparison. If the prompt
+  file changes after capture, the capture is stale.
+- **Input hash divergence**: blocks replay. A response cannot be replayed
+  against a modified diff.
+
+### Measured-only-from-live
+
+Only the validated `--live` path produces `measured` captures. The
+`--simulated` path produces `simulated` captures. There is **no CLI
+parameter** that can promote a simulation to measured — the provenance type
+is determined by the code path, not by user input.
+
+### Trusted local files
+
+Local manually administered files (fixtures, captures, adjudications,
+baselines) are **trusted administrator input**. No cryptographic signature,
+remote attestation, or protection against a malicious maintainer is required.
 
 ## Fixture format
 
-Each fixture is a JSON file in `fixtures/`. Fixtures are generated by
-`generate_fixtures.py`, which constructs diffs programmatically to guarantee
-hunk header correctness.
+Fixtures are generated by `generate_fixtures.py`:
 
 ```json
 {
@@ -69,21 +131,10 @@ hunk header correctness.
   "description": "User lookup refactored from parameterised query to string interpolation",
   "mode": "security",
   "category": "security",
-  "provenance": {
-    "type": "synthetic",
-    "recorded_at": "2026-12-31T00:00:00Z",
-    "prompt_hashes": { "security.md": "1a9e4c83a52b04c8" },
-    "model": "",
-    "notes": "SYNTHETIC recording: authored to match expectations..."
-  },
+  "provenance": { "type": "synthetic", "...": "..." },
   "input": {
     "files": [
-      {
-        "path": "src/db/users.py",
-        "status": "modified",
-        "patch": "@@ -2,10 +2,8 @@\n...",
-        "content": "... full file content at head SHA"
-      }
+      { "path": "src/db/users.py", "status": "modified", "patch": "@@ ...", "content": "..." }
     ]
   },
   "expected": {
@@ -91,21 +142,13 @@ hunk header correctness.
       {
         "path": "src/db/users.py",
         "line": 5,
-        "kind": "injection",
-        "match": {
-          "keywords": ["sql", "injection", "query", "interpolat"],
-          "cwe": "CWE-89",
-          "min_severity": "high"
-        },
-        "description": "User-controlled username is interpolated directly into SQL query string"
+        "controlled_kind": "injection",
+        "cwe": "CWE-89",
+        "description": "User-controlled username is interpolated into SQL"
       }
     ],
     "non_findings": [
-      {
-        "path": "src/db/users.py",
-        "line": 12,
-        "reason": "list_users uses a static query with no user input"
-      }
+      { "path": "src/db/users.py", "line": 12, "reason": "Static query, no user input" }
     ]
   },
   "recorded_output": {
@@ -120,7 +163,12 @@ hunk header correctness.
         "explanation": "...",
         "severity": "high",
         "cwe": "CWE-89",
-        "suggestion": "..."
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "injection",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author"
+        }
       }
     ],
     "coverage_limits": []
@@ -128,117 +176,23 @@ hunk header correctness.
 }
 ```
 
-### Field reference
-
-| Field | Required | Description |
-| --- | --- | --- |
-| `id` | yes | Unique identifier; matches the filename without `.json` |
-| `description` | yes | One-line scenario summary. **Must NOT contain expected-answer leakage** -- it is sent to the model in live mode. |
-| `mode` | yes | `"general"` (uses `prompts/review.md`) or `"security"` (uses `prompts/security.md`) |
-| `category` | yes | `"security"`, `"false-positive"`, or `"general"` |
-| `provenance.type` | yes | `"synthetic"` (authored) or `"measured"` (live API capture) |
-| `provenance.recorded_at` | yes | ISO 8601 timestamp of when the recording was captured |
-| `provenance.prompt_hashes` | yes | Truncated SHA-256 of prompt files at recording time; used for staleness detection |
-| `provenance.model` | no | Model identifier used for measured recordings |
-| `input.files[].patch` | yes | Unified diff patch; validated for hunk header correctness |
-| `input.files[].content` | no | Full file content at head SHA; validated against patch |
-| `expected.findings[].match.keywords` | no | Semantic keywords; at least one must appear in the recorded finding's title+explanation |
-| `expected.findings[].match.cwe` | no | Required CWE identifier (e.g. `"CWE-89"`) |
-| `expected.findings[].match.min_severity` | no | Minimum required severity (`"low"`, `"medium"`, `"high"`, `"critical"`) |
-| `recorded_output` | yes | The model's structured response (same shape as `ReviewAnalysis`) |
-
-### Matching rules (semantic, one-to-one)
-
-- **Location**: path and line must match exactly.
-- **Keywords**: if specified, at least one keyword must appear (case-insensitive) in the recorded finding's title + explanation.
-- **CWE**: if specified, the recorded finding's CWE must match exactly.
-- **Severity**: if `min_severity` is specified, the recorded finding's severity must be at or above that level.
-- **One-to-one assignment**: each recorded finding can satisfy at most one expected finding, and vice versa. Duplicate recorded findings at the same location are counted as false positives.
-
-### Diff coherence validation
-
-The harness automatically validates every fixture's diff before evaluation:
-
-1. Hunk header line counts (`@@ -old,count +new,count @@`) match actual body line counts.
-2. Expected finding lines fall within RIGHT-side diff ranges.
-3. Expected non-finding lines fall within RIGHT-side diff ranges.
-4. When full content is provided, added lines in the diff match the content at the same line numbers.
-
-Run `bash tests/regression/prompts/run.sh --check-diffs` to validate only.
-
-## Provenance
-
-Every fixture carries a `provenance` block:
-
-- **`type: "synthetic"`**: The recorded output was authored by a human to match
-  expectations. Metrics reflect authored expectations, **not measured model
-  behavior**. The harness displays a prominent warning when synthetic
-  recordings are present.
-- **`type: "measured"`**: The recorded output was captured from a live model
-  call via `--live` mode. Includes the model identifier and recording timestamp.
-
-**Staleness detection**: Each fixture records the prompt file hashes at
-capturing time. When prompts change, affected fixtures are flagged as **stale**
-in the report. Stale recordings means the metrics no longer reflect the current
-prompts and should be recaptured.
-
-**Current status**: All 9 fixtures are synthetic. Real baseline capture via
-`--live` mode is **blocked pending maintainer authorization** (requires
-`MISTRAL_API_KEY` and incurs API cost).
-
-## Baseline comparison
-
-`baseline-report.json` records metrics, prompt hashes, and provenance summary.
-
-```bash
-# Relative mode (default): only fails when metrics are WORSE than baseline.
-# A fixture that had FP=1 in the baseline and still has FP=1 is NOT a regression.
-bash tests/regression/prompts/run.sh --compare tests/regression/prompts/baseline-report.json
-
-# Strict mode: also flags any non-zero FP/FN, even if unchanged from baseline.
-bash tests/regression/prompts/run.sh --compare tests/regression/prompts/baseline-report.json --strict
-```
-
-## Live and simulated modes
-
-### Simulated mode (no API cost)
-
-Exercises the full live-mode code path (prompt rendering, response parsing,
-`validate_analysis` chain) using a simulated client that returns the fixture's
-recorded output. Used to verify the live path is correctly wired:
-
-```bash
-bash tests/regression/prompts/run.sh --simulated
-```
-
-### Live mode (requires authorization)
-
-Sends each fixture to the Mistral API using the **same code path as the
-worker** (`render_prompt` -> `ChatCompletionRequest` -> `chat.parse_async`
-with `ReviewAnalysis` -> `validate_analysis`):
-
-```bash
-MISTRAL_API_KEY=... bash tests/regression/prompts/run.sh --live
-```
-
-Live mode is **not** used in CI. It requires `MISTRAL_API_KEY`, incurs API
-costs, and must be authorized by a maintainer. The fixture `description` field
-is sent as the PR title -- it must not contain expected-answer leakage.
+Synthetic fixtures are **born adjudicated** — the `adjudication` block is
+assigned at authoring time since there is no live capture to adjudicate.
 
 ## CI integration
 
 The harness runs in CI (`.github/workflows/ci.yml`, `python` job):
 
-1. `--check-diffs`: validates diff coherence of all fixtures (blocking).
-2. Recorded mode: evaluates all fixtures against expectations (blocking).
-3. `--compare baseline-report.json`: checks for relative regressions (blocking).
+1. `--check-diffs`: validates diff coherence (blocking)
+2. `--compare baseline-report.json`: relative regression check (blocking)
 
-## Adding a fixture
+CI uses `--compare` mode so the exit code reflects relative regressions only,
+not absolute FP/FN counts.
 
-1. Add a generator function to `generate_fixtures.py` defining the before/after
-   file content. The script computes the diff programmatically.
-2. Run `python3 tests/regression/prompts/generate_fixtures.py`.
-3. Run `bash tests/regression/prompts/run.sh --check-diffs` to validate.
-4. Run `bash tests/regression/prompts/run.sh` to verify evaluation.
-5. Regenerate the baseline:
-   `bash tests/regression/prompts/run.sh --write-baseline tests/regression/prompts/baseline-report.json`
+## Remaining limitations
+
+- **All fixtures are synthetic.** Real baseline capture via `--live` requires
+  maintainer authorization (MISTRAL_API_KEY + API cost).
+- **Live mode not verified against real API.** Tested via `--simulated` mode
+  and capture/replay round-trip only.
+- **Full bun checks not run** in the development worktree.

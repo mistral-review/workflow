@@ -7,7 +7,7 @@
     "type": "synthetic",
     "recorded_at": "2026-12-31T00:00:00Z",
     "prompt_hashes": {
-      "security.md": "1a9e4c83a52b04c8"
+      "security.md": "1a9e4c83a52b04c894c917826f830df8d225f2dc51846439613ffc0a96852a01"
     },
     "model": "",
     "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
@@ -27,19 +27,8 @@
       {
         "path": "src/db/users.py",
         "line": 5,
-        "kind": "injection",
-        "match": {
-          "keywords": [
-            "sql",
-            "injection",
-            "query",
-            "interpolat",
-            "parameteriz",
-            "concatenat"
-          ],
-          "min_keyword_matches": 2,
-          "cwe": "CWE-89"
-        },
+        "controlled_kind": "injection",
+        "cwe": "CWE-89",
         "description": "User-controlled username is interpolated directly into SQL query string"
       }
     ],
@@ -63,7 +52,14 @@
         "explanation": "The username parameter is interpolated directly into the SQL query string using an f-string instead of a parameterised query. An attacker can supply a crafted username containing SQL syntax to read or modify arbitrary database content. CWE-89. The fix is to restore the parameterised query.",
         "severity": "high",
         "cwe": "CWE-89",
-        "suggestion": "cursor = conn.execute(\n    \"SELECT id, name, email FROM users WHERE name = ?\",\n    (username,)\n)"
+        "suggestion": "cursor = conn.execute(\n    \"SELECT id, name, email FROM users WHERE name = ?\",\n    (username,)\n)",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "injection",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
       }
     ],
     "coverage_limits": []

@@ -2,34 +2,64 @@
 """Prompt regression harness for Mistral Review.
 
 Evaluates the review prompts (prompts/review.md, prompts/security.md) against
-a versioned corpus of diff fixtures with expected findings and non-findings.
+a versioned corpus of diff fixtures. Scoring is deterministic and structural:
+exact file, RIGHT-side line, maintainer-adjudicated controlled kind, and CWE
+when required. No lexical/keyword/title/explanation heuristics are used.
+
+ADJUDICATION MODEL (Option B Simplified):
+  - Each captured finding receives a maintainer-adjudicated controlled kind
+    (or "other" when no expected diagnosis matches).
+  - Titles and explanations remain visible for human review but are NOT
+    lexically scored.
+  - Adjudication is stored separately from the original model response.
+  - New captures start "pending" until explicit adjudication. Pending
+    captures produce no relevance metric presented as measured.
+  - A new capture invalidates the previous adjudication.
+
+PROVENANCE CONTRACT:
+  - Reports and replay use the provenance of the capture actually evaluated,
+    never the fixture provenance.
+  - Full SHA-256 of the prompt used; any prompt hash divergence blocks
+    replay/comparison.
+  - Fixture input content is hashed so a response cannot be replayed against
+    a modified diff.
+  - requested_model and returned_model are distinct fields; returned_model
+    stays null when the SDK does not supply it.
+  - Only the validated live path produces measured captures. No public CLI
+    parameter or simulated path can promote a simulation to measured.
+  - Local manually administered files are trusted administrator input. No
+    cryptographic signature or remote attestation is required.
 
 Modes:
-
   recorded (default, deterministic, no API cost)
-      Compares the recorded model output stored in each fixture against the
-      fixture's expectations. Used in CI. Each fixture carries provenance
-      metadata (synthetic vs measured, prompt hashes at recording time) so
-      stale recordings are detected when prompts change.
+      Compares recorded outputs stored in fixtures against expectations.
+      Used in CI. Provenance is "synthetic" (authored).
+
+  simulated (no API cost)
+      Exercises the live code path with a simulated client. Provenance is
+      "simulated", never "measured".
 
   live (optional, costs API credits, requires authorisation)
-      Renders the actual prompt template, sends the fixture diff to the
-      Mistral API using the same code path as the worker (render_prompt,
-      ReviewAnalysis response format, validate_analysis), and compares the
-      live response against expectations. Requires MISTRAL_API_KEY.
-      Never run in CI.
+      Sends fixtures to the Mistral API using the worker's code path.
+      Provenance is "measured" only after successful validation.
+      Captures start "pending" adjudication.
+
+  replay (no API cost)
+      Replays saved captures. Blocks on prompt/input hash divergence.
 
 Usage:
     python3 harness.py                        # recorded mode, print report
-    python3 harness.py --write-baseline PATH  # recorded mode, write baseline JSON
-    python3 harness.py --compare PATH         # recorded mode, diff against baseline
-    python3 harness.py --compare PATH --strict  # also fail on any FP/FN (perfect score)
-    python3 harness.py --live                 # live mode (requires MISTRAL_API_KEY)
-    python3 harness.py --fixture ID           # run a single fixture by id
     python3 harness.py --check-diffs          # validate diff coherence only
+    python3 harness.py --compare PATH         # compare against baseline
+    python3 harness.py --compare PATH --strict  # also fail on imperfect scores
+    python3 harness.py --simulated            # simulated client mode
+    python3 harness.py --simulated --capture-dir DIR  # save simulated captures
+    python3 harness.py --replay-dir DIR       # replay saved captures
+    python3 harness.py --live --capture-dir DIR  # live mode with capture
+    python3 harness.py --adjudicate DIR       # adjudicate pending captures
+    python3 harness.py --fixture ID           # run a single fixture
 
-Run from the repository root or anywhere; the harness resolves paths relative
-to its own location.
+Run from the repository root or anywhere; paths resolve relative to this file.
 """
 
 from __future__ import annotations
@@ -51,9 +81,10 @@ PROMPTS_DIR = REPO_ROOT / "prompts"
 WORKER_SRC = REPO_ROOT / "apps" / "worker" / "src"
 
 Mode = Literal["general", "security"]
-ProvenanceType = Literal["synthetic", "measured"]
+ProvenanceType = Literal["synthetic", "simulated", "measured"]
+AdjudicationStatus = Literal["pending", "adjudicated"]
 
-_SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+CAPTURE_FORMAT_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -62,13 +93,7 @@ _SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
 def _try_import_worker() -> bool:
-    """Attempt to import the worker's shared validation code.
-
-    Returns True when the worker package is importable (full dev environment),
-    False otherwise (standalone harness usage). When available, the harness
-    reuses the exact same render_prompt / validate_analysis / parse_new_line_ranges
-    code path as the production worker.
-    """
+    """Attempt to import the worker's shared validation code."""
     global _worker_available, render_prompt, validate_analysis, parse_new_line_ranges  # noqa: PLW0603
     global ReviewAnalysis, ReviewFinding, ChangedFile, LineRange  # noqa: PLW0603
 
@@ -96,7 +121,6 @@ def _try_import_worker() -> bool:
 
 _worker_available = False
 
-# These are set by _try_import_worker() or by the local fallbacks below.
 render_prompt: Any = None
 validate_analysis: Any = None
 parse_new_line_ranges: Any = None
@@ -107,7 +131,7 @@ LineRange: Any = None
 
 
 # ---------------------------------------------------------------------------
-# Local fallbacks (used when worker package is not importable)
+# Local fallbacks
 # ---------------------------------------------------------------------------
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -115,7 +139,6 @@ _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
 
 
 def _fallback_parse_new_line_ranges(patch: str) -> list[tuple[int, int]]:
-    """Parse RIGHT-side line ranges from a unified diff patch."""
     ranges: list[tuple[int, int]] = []
     for line in patch.splitlines():
         m = _HUNK_HEADER.match(line)
@@ -129,8 +152,6 @@ def _fallback_parse_new_line_ranges(patch: str) -> list[tuple[int, int]]:
 
 
 def _fallback_render_prompt(template: str, values: dict[str, str]) -> str:
-    """Single-pass placeholder substitution, same semantics as the worker."""
-
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
         if name not in values:
@@ -141,37 +162,68 @@ def _fallback_render_prompt(template: str, values: dict[str, str]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Hashing (Contract 5: full SHA-256, input content hashing)
+# ---------------------------------------------------------------------------
+
+
+def full_sha256(data: bytes) -> str:
+    """Compute full SHA-256 hex digest."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_prompt_sha256(path: Path) -> str:
+    """Compute full SHA-256 of a prompt file."""
+    return full_sha256(path.read_bytes())
+
+
+def compute_input_sha256(fixture: Fixture) -> str:
+    """Compute SHA-256 of the fixture input content (diffs + file content).
+
+    This ensures a captured response cannot be replayed against a modified
+    diff. The hash covers all file paths, patches, and content.
+    """
+    parts: list[str] = []
+    for f in fixture.files:
+        parts.append(f"path:{f.path}")
+        parts.append(f"status:{f.status}")
+        parts.append(f"patch:{f.patch}")
+        parts.append(f"content:{f.content}")
+    return full_sha256("\n".join(parts).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class MatchCriteria:
-    """Semantic matching criteria for an expected finding.
+class Adjudication:
+    """Human adjudication of a captured finding (Contract 1, 3).
 
-    keyword matching: by default ALL keywords must appear in the recorded
-    finding's title+explanation (case-insensitive substring). This prevents
-    generic single-keyword matches (e.g. "check" matching "Missing
-    authorization check" for a null-dereference expectation). Set
-    min_keyword_matches to a lower value to allow partial matches, or use
-    more specific keywords.
+    Stored separately from the original model response. The original
+    title/explanation are preserved for human review but are NOT scored.
     """
 
-    keywords: list[str] = field(default_factory=list)
-    min_keyword_matches: int | None = None  # None = all keywords required
-    cwe: str | None = None
-    min_severity: str | None = None
+    status: AdjudicationStatus = "pending"
+    controlled_kind: str | None = None  # null when pending; "other" when no match
+    adjudicated_at: str | None = None
+    adjudicated_by: str | None = None
+    notes: str | None = None
 
 
 @dataclass
 class ExpectedFinding:
-    """A finding the model is expected to report."""
+    """A finding the model is expected to report.
+
+    Matching is structural: exact path, exact RIGHT-side line, adjudicated
+    controlled kind, and CWE when required. No lexical heuristics.
+    """
 
     path: str
     line: int
-    kind: str
+    controlled_kind: str  # e.g. "injection", "null-dereference", "authorization"
+    cwe: str | None = None  # Required CWE; null = CWE not required for match
     description: str = ""
-    match: MatchCriteria = field(default_factory=MatchCriteria)
 
 
 @dataclass
@@ -195,7 +247,12 @@ class FixtureFile:
 
 @dataclass
 class RecordedFinding:
-    """A finding as returned by the model (recorded or live)."""
+    """A finding as returned by the model.
+
+    The original response fields (title, explanation, etc.) are preserved
+    for human review. Scoring uses only structural fields (path, line, cwe)
+    plus the separately-stored adjudication.controlled_kind.
+    """
 
     title: str
     priority: str
@@ -205,6 +262,7 @@ class RecordedFinding:
     severity: str | None = None
     cwe: str | None = None
     suggestion: str | None = None
+    adjudication: Adjudication = field(default_factory=Adjudication)
 
 
 @dataclass
@@ -218,14 +276,19 @@ class ModelOutput:
 
 
 @dataclass
-class Provenance:
-    """Provenance metadata for a recorded model output."""
+class CaptureProvenance:
+    """Provenance of the capture actually evaluated (Contract 5, 6, 7).
 
-    type: ProvenanceType  # "synthetic" (authored) or "measured" (live API capture)
-    recorded_at: str  # ISO 8601 timestamp
-    prompt_hashes: dict[str, str]  # SHA-256 (truncated) of prompt files at recording time
-    model: str = ""
-    notes: str = ""
+    Reports and replay use THIS provenance, never the fixture provenance.
+    """
+
+    type: ProvenanceType
+    captured_at: str  # UTC ISO 8601
+    requested_model: str
+    returned_model: str | None  # null when SDK does not supply it
+    prompt_sha256: dict[str, str]  # Full SHA-256 of prompt files used
+    input_sha256: str  # SHA-256 of fixture input content
+    adjudication_status: AdjudicationStatus
 
 
 @dataclass
@@ -240,7 +303,9 @@ class Fixture:
     expected_findings: list[ExpectedFinding]
     expected_non_findings: list[ExpectedNonFinding]
     recorded_output: ModelOutput
-    provenance: Provenance
+    # Fixture-level provenance describes how the recorded_output was authored.
+    # This is NOT used for scoring -- capture provenance is used instead.
+    fixture_provenance_type: ProvenanceType = "synthetic"
 
     @property
     def prompt_path(self) -> Path:
@@ -260,8 +325,11 @@ class FixtureResult:
     false_negatives: list[str]
     non_finding_violations: list[str]
     provenance_type: ProvenanceType = "synthetic"
+    adjudication_status: AdjudicationStatus = "adjudicated"
     stale: bool = False
     staleness_note: str = ""
+    input_hash_match: bool = True
+    prompt_hash_match: bool = True
 
     @property
     def tp_count(self) -> int:
@@ -285,9 +353,14 @@ class FixtureResult:
         total = self.tp_count + self.fn_count
         return self.tp_count / total if total > 0 else 1.0
 
+    @property
+    def is_pending(self) -> bool:
+        """Pending adjudication: no relevance metric is presented as measured."""
+        return self.adjudication_status == "pending"
+
 
 # ---------------------------------------------------------------------------
-# Diff coherence validation (Finding 3)
+# Diff coherence validation (preserved from previous review)
 # ---------------------------------------------------------------------------
 
 
@@ -299,33 +372,21 @@ class DiffCoherenceError:
 
 
 def _parse_hunk_header(line: str) -> tuple[int, int, int, int] | None:
-    """Parse a unified diff hunk header. Returns (old_start, old_count, new_start, new_count)."""
     m = _HUNK_HEADER.match(line)
     if m is None:
         return None
-    old_start = int(m.group(1))
-    old_count = int(m.group(2) or "1")
-    new_start = int(m.group(3))
-    new_count = int(m.group(4) or "1")
-    return old_start, old_count, new_start, new_count
+    return int(m.group(1)), int(m.group(2) or "1"), int(m.group(3)), int(m.group(4) or "1")
 
 
 def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
-    """Validate that fixture diffs are internally consistent.
-
-    Checks:
-    1. Hunk header line counts match actual +/- /context line counts.
-    2. Expected finding lines fall within RIGHT-side diff ranges.
-    3. Expected non-finding lines are valid RIGHT-side lines.
-    4. When full content is provided, patched lines appear in the content.
-    """
+    """Validate that fixture diffs are internally consistent."""
     errors: list[DiffCoherenceError] = []
 
     for f in fixture.files:
         patch_lines = f.patch.splitlines()
         i = 0
         right_ranges: list[tuple[int, int]] = []
-        right_lines_content: dict[int, str] = {}  # new_line_no -> content
+        right_lines_content: dict[int, str] = {}
 
         while i < len(patch_lines):
             line = patch_lines[i]
@@ -355,10 +416,8 @@ def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
                     right_lines_content[new_line_no] = body[1:]
                     new_line_no += 1
                 elif body.startswith("\\"):
-                    # "No newline at end of file" marker
                     pass
                 else:
-                    # Empty line in diff context
                     actual_old += 1
                     actual_new += 1
                     right_lines_content[new_line_no] = ""
@@ -370,10 +429,8 @@ def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
                     DiffCoherenceError(
                         fixture_id=fixture.id,
                         path=f.path,
-                        message=(
-                            f"hunk @@ -{old_start},{old_count} +{new_start},{new_count} @@: "
-                            f"header says old_count={old_count} but body has {actual_old} old lines"
-                        ),
+                        message=f"hunk @@ -{old_start},{old_count} +{new_start},{new_count} @@: "
+                        f"header says old_count={old_count} but body has {actual_old} old lines",
                     )
                 )
             if actual_new != new_count:
@@ -381,45 +438,38 @@ def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
                     DiffCoherenceError(
                         fixture_id=fixture.id,
                         path=f.path,
-                        message=(
-                            f"hunk @@ -{old_start},{old_count} +{new_start},{new_count} @@: "
-                            f"header says new_count={new_count} but body has {actual_new} new lines"
-                        ),
+                        message=f"hunk @@ -{old_start},{old_count} +{new_start},{new_count} @@: "
+                        f"header says new_count={new_count} but body has {actual_new} new lines",
                     )
                 )
 
             if new_count > 0:
                 right_ranges.append((new_start, new_start + new_count - 1))
 
-        # Check expected findings are within RIGHT ranges
         for ef in fixture.expected_findings:
             if ef.path != f.path:
                 continue
-            in_range = any(start <= ef.line <= end for start, end in right_ranges)
-            if not in_range:
+            if not any(start <= ef.line <= end for start, end in right_ranges):
                 errors.append(
                     DiffCoherenceError(
                         fixture_id=fixture.id,
                         path=f.path,
-                        message=(f"expected finding at line {ef.line} is outside RIGHT diff ranges {right_ranges}"),
+                        message=f"expected finding at line {ef.line} is outside RIGHT diff ranges {right_ranges}",
                     )
                 )
 
-        # Check expected non-findings are within RIGHT ranges
         for nf in fixture.expected_non_findings:
             if nf.path != f.path:
                 continue
-            in_range = any(start <= nf.line <= end for start, end in right_ranges)
-            if not in_range:
+            if not any(start <= nf.line <= end for start, end in right_ranges):
                 errors.append(
                     DiffCoherenceError(
                         fixture_id=fixture.id,
                         path=f.path,
-                        message=(f"expected non-finding at line {nf.line} is outside RIGHT diff ranges {right_ranges}"),
+                        message=f"expected non-finding at line {nf.line} is outside RIGHT diff ranges {right_ranges}",
                     )
                 )
 
-        # Check content consistency: added lines should appear in full content
         if f.content:
             content_lines = f.content.splitlines()
             for line_no, added_text in right_lines_content.items():
@@ -430,10 +480,8 @@ def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
                             DiffCoherenceError(
                                 fixture_id=fixture.id,
                                 path=f.path,
-                                message=(
-                                    f"content mismatch at line {line_no}: "
-                                    f"diff adds {added_text!r} but content has {actual!r}"
-                                ),
+                                message=f"content mismatch at line {line_no}: "
+                                f"diff adds {added_text!r} but content has {actual!r}",
                             )
                         )
 
@@ -441,7 +489,6 @@ def validate_diff_coherence(fixture: Fixture) -> list[DiffCoherenceError]:
 
 
 def validate_all_diffs(fixtures: list[Fixture]) -> list[DiffCoherenceError]:
-    """Validate diff coherence for all fixtures."""
     all_errors: list[DiffCoherenceError] = []
     for fixture in fixtures:
         all_errors.extend(validate_diff_coherence(fixture))
@@ -449,62 +496,22 @@ def validate_all_diffs(fixtures: list[Fixture]) -> list[DiffCoherenceError]:
 
 
 # ---------------------------------------------------------------------------
-# Provenance and staleness (Finding 1)
-# ---------------------------------------------------------------------------
-
-
-def compute_prompt_hash(path: Path) -> str:
-    """Compute truncated SHA-256 of a prompt file."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
-
-
-def check_staleness(fixture: Fixture) -> tuple[bool, str]:
-    """Check whether a fixture's recorded output is stale relative to current prompts.
-
-    Returns (is_stale, note). A recording is stale when the current prompt file
-    hash differs from the hash recorded in the fixture's provenance.
-    """
-    current_hash = compute_prompt_hash(fixture.prompt_path)
-    recorded_hash = fixture.provenance.prompt_hashes.get(fixture.prompt_path.name, "")
-    if not recorded_hash:
-        return True, f"no prompt hash recorded in provenance for {fixture.prompt_path.name}"
-    if current_hash != recorded_hash:
-        return True, (f"prompt {fixture.prompt_path.name} changed: recorded={recorded_hash} current={current_hash}")
-    return False, ""
-
-
-# ---------------------------------------------------------------------------
 # Fixture loading
 # ---------------------------------------------------------------------------
-
-
-def _parse_match_criteria(raw: dict[str, Any] | None) -> MatchCriteria:
-    if raw is None:
-        return MatchCriteria()
-    return MatchCriteria(
-        keywords=raw.get("keywords", []),
-        min_keyword_matches=raw.get("min_keyword_matches"),
-        cwe=raw.get("cwe"),
-        min_severity=raw.get("min_severity"),
-    )
 
 
 def _parse_expected_finding(raw: dict[str, Any]) -> ExpectedFinding:
     return ExpectedFinding(
         path=raw["path"],
         line=raw["line"],
-        kind=raw["kind"],
+        controlled_kind=raw["controlled_kind"],
+        cwe=raw.get("cwe"),
         description=raw.get("description", ""),
-        match=_parse_match_criteria(raw.get("match")),
     )
 
 
 def _parse_expected_non_finding(raw: dict[str, Any]) -> ExpectedNonFinding:
-    return ExpectedNonFinding(
-        path=raw["path"],
-        line=raw["line"],
-        reason=raw["reason"],
-    )
+    return ExpectedNonFinding(path=raw["path"], line=raw["line"], reason=raw["reason"])
 
 
 def _parse_fixture_file(raw: dict[str, Any]) -> FixtureFile:
@@ -517,6 +524,16 @@ def _parse_fixture_file(raw: dict[str, Any]) -> FixtureFile:
 
 
 def _parse_recorded_finding(raw: dict[str, Any]) -> RecordedFinding:
+    adj_raw = raw.get("adjudication")
+    adjudication = Adjudication()
+    if adj_raw is not None:
+        adjudication = Adjudication(
+            status=adj_raw.get("status", "pending"),
+            controlled_kind=adj_raw.get("controlled_kind"),
+            adjudicated_at=adj_raw.get("adjudicated_at"),
+            adjudicated_by=adj_raw.get("adjudicated_by"),
+            notes=adj_raw.get("notes"),
+        )
     return RecordedFinding(
         title=raw["title"],
         priority=raw["priority"],
@@ -526,6 +543,7 @@ def _parse_recorded_finding(raw: dict[str, Any]) -> RecordedFinding:
         severity=raw.get("severity"),
         cwe=raw.get("cwe"),
         suggestion=raw.get("suggestion"),
+        adjudication=adjudication,
     )
 
 
@@ -538,26 +556,7 @@ def _parse_model_output(raw: dict[str, Any]) -> ModelOutput:
     )
 
 
-def _parse_provenance(raw: dict[str, Any] | None) -> Provenance:
-    if raw is None:
-        # Fixtures without explicit provenance are treated as synthetic/authored.
-        return Provenance(
-            type="synthetic",
-            recorded_at="",
-            prompt_hashes={},
-            notes="no provenance block; treated as synthetic",
-        )
-    return Provenance(
-        type=raw.get("type", "synthetic"),
-        recorded_at=raw.get("recorded_at", ""),
-        prompt_hashes=raw.get("prompt_hashes", {}),
-        model=raw.get("model", ""),
-        notes=raw.get("notes", ""),
-    )
-
-
 def load_fixture(path: Path) -> Fixture:
-    """Load and validate a single fixture file."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     fixture = Fixture(
         id=raw["id"],
@@ -568,17 +567,14 @@ def load_fixture(path: Path) -> Fixture:
         expected_findings=[_parse_expected_finding(f) for f in raw["expected"]["findings"]],
         expected_non_findings=[_parse_expected_non_finding(f) for f in raw["expected"]["non_findings"]],
         recorded_output=_parse_model_output(raw["recorded_output"]),
-        provenance=_parse_provenance(raw.get("provenance")),
+        fixture_provenance_type=raw.get("provenance", {}).get("type", "synthetic"),
     )
     if fixture.mode not in ("general", "security"):
         raise ValueError(f"{path.name}: invalid mode {fixture.mode!r}")
-    if fixture.provenance.type not in ("synthetic", "measured"):
-        raise ValueError(f"{path.name}: invalid provenance type {fixture.provenance.type!r}")
     return fixture
 
 
 def load_all_fixtures() -> list[Fixture]:
-    """Load every fixture in the fixtures directory, sorted by id."""
     fixtures = []
     for path in sorted(FIXTURES_DIR.glob("*.json")):
         fixtures.append(load_fixture(path))
@@ -586,51 +582,36 @@ def load_all_fixtures() -> list[Fixture]:
 
 
 # ---------------------------------------------------------------------------
-# Semantic matching and one-to-one assignment (Finding 4)
+# Structural matching (Contract 1, 2: NO lexical heuristics)
 # ---------------------------------------------------------------------------
 
 
-def _finding_text(finding: RecordedFinding) -> str:
-    """Combine title and explanation for keyword matching."""
-    return f"{finding.title} {finding.explanation}".casefold()
+def _finding_key(path: str, line: int) -> str:
+    return f"{path}:{line}"
 
 
-def _semantic_match(expected: ExpectedFinding, actual: RecordedFinding) -> tuple[bool, str]:
-    """Check whether an actual finding semantically matches an expected finding.
+def _structural_match(expected: ExpectedFinding, actual: RecordedFinding) -> tuple[bool, str]:
+    """Structural match: exact path, line, adjudicated kind, CWE when required.
 
-    Returns (matches, reason). Location (path+line) must match exactly, then:
-    - Keywords: ALL keywords must appear in title+explanation by default
-      (min_keyword_matches overrides to allow partial matches). This prevents
-      generic single-keyword false matches.
-    - If cwe is specified, the actual finding's cwe must match.
-    - If min_severity is specified, actual severity must be >= min_severity.
+    NO keyword, title, or explanation heuristics. The adjudicated controlled
+    kind is the sole semantic signal, assigned by a human maintainer.
     """
     if actual.path != expected.path or actual.line != expected.line:
-        return False, f"location mismatch: expected {expected.path}:{expected.line}, got {actual.path}:{actual.line}"
+        return False, f"location: expected {expected.path}:{expected.line}, got {actual.path}:{actual.line}"
 
-    criteria = expected.match
-    text = _finding_text(actual)
+    # Adjudicated controlled kind must match
+    adj_kind = actual.adjudication.controlled_kind
+    if adj_kind is None:
+        return False, "finding not yet adjudicated (controlled_kind is null)"
+    if adj_kind != expected.controlled_kind:
+        return False, f"controlled_kind: expected {expected.controlled_kind!r}, got {adj_kind!r}"
 
-    if criteria.keywords:
-        matched = sum(1 for kw in criteria.keywords if kw.casefold() in text)
-        required = criteria.min_keyword_matches if criteria.min_keyword_matches is not None else len(criteria.keywords)
-        if matched < required:
-            return False, (
-                f"keyword match {matched}/{len(criteria.keywords)} below required {required}: "
-                f"keywords={criteria.keywords}"
-            )
-
-    if criteria.cwe is not None:
+    # CWE must match when required
+    if expected.cwe is not None:
         actual_cwe = (actual.cwe or "").upper().replace("CWE-", "")
-        expected_cwe = criteria.cwe.upper().replace("CWE-", "")
+        expected_cwe = expected.cwe.upper().replace("CWE-", "")
         if actual_cwe != expected_cwe:
-            return False, f"CWE mismatch: expected {criteria.cwe}, got {actual.cwe}"
-
-    if criteria.min_severity is not None and actual.severity is not None:
-        min_rank = _SEVERITY_ORDER.get(criteria.min_severity, 0)
-        actual_rank = _SEVERITY_ORDER.get(actual.severity, 0)
-        if actual_rank < min_rank:
-            return False, f"severity {actual.severity} below minimum {criteria.min_severity}"
+            return False, f"CWE: expected {expected.cwe}, got {actual.cwe}"
 
     return True, ""
 
@@ -639,12 +620,7 @@ def _one_to_one_assign(
     expected_findings: list[ExpectedFinding],
     actual_findings: list[RecordedFinding],
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
-    """Greedy one-to-one assignment between expected and actual findings.
-
-    Returns (matches, unmatched_expected, unmatched_actual) where matches is a
-    list of (expected_index, actual_index) pairs. Each actual finding can match
-    at most one expected finding and vice versa.
-    """
+    """Greedy one-to-one assignment. Each actual matches at most one expected."""
     matches: list[tuple[int, int]] = []
     used_actual: set[int] = set()
     unmatched_expected: list[int] = []
@@ -654,7 +630,7 @@ def _one_to_one_assign(
         for ai, actual in enumerate(actual_findings):
             if ai in used_actual:
                 continue
-            ok, _ = _semantic_match(expected, actual)
+            ok, _ = _structural_match(expected, actual)
             if ok:
                 best_ai = ai
                 break
@@ -673,18 +649,46 @@ def _one_to_one_assign(
 # ---------------------------------------------------------------------------
 
 
-def _finding_key(path: str, line: int) -> str:
-    return f"{path}:{line}"
+def evaluate_fixture(
+    fixture: Fixture,
+    output: ModelOutput,
+    *,
+    provenance: CaptureProvenance | None = None,
+) -> FixtureResult:
+    """Evaluate a model output against a fixture's expectations.
 
-
-def evaluate_fixture(fixture: Fixture, output: ModelOutput) -> FixtureResult:
-    """Compare a model output against a fixture's expectations.
-
-    Uses semantic matching with one-to-one assignment: each recorded finding
-    can satisfy at most one expected finding, and each expected finding
-    requires a semantically matching recorded finding at the exact location.
+    Uses structural matching with one-to-one assignment. When provenance is
+    provided, hash divergence (prompt or input) is detected and reported.
+    Pending adjudication produces no relevance metric presented as measured.
     """
-    is_stale, staleness_note = check_staleness(fixture)
+    prov = provenance or CaptureProvenance(
+        type=fixture.fixture_provenance_type,
+        captured_at="",
+        requested_model="",
+        returned_model=None,
+        prompt_sha256={},
+        input_sha256="",
+        adjudication_status="adjudicated",
+    )
+
+    # Hash divergence checks (Contract 5)
+    prompt_hash_match = True
+    staleness_note = ""
+    if prov.prompt_sha256:
+        current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
+        recorded_hash = prov.prompt_sha256.get(fixture.prompt_path.name, "")
+        if recorded_hash and current_prompt_hash != recorded_hash:
+            prompt_hash_match = False
+            staleness_note = f"prompt {fixture.prompt_path.name} SHA-256 diverged"
+
+    input_hash_match = True
+    if prov.input_sha256:
+        current_input_hash = compute_input_sha256(fixture)
+        if current_input_hash != prov.input_sha256:
+            input_hash_match = False
+            staleness_note = (staleness_note + "; " if staleness_note else "") + "fixture input SHA-256 diverged"
+
+    is_pending = prov.adjudication_status == "pending"
 
     matches, unmatched_expected, unmatched_actual = _one_to_one_assign(
         fixture.expected_findings,
@@ -692,20 +696,18 @@ def evaluate_fixture(fixture: Fixture, output: ModelOutput) -> FixtureResult:
     )
 
     true_positives: list[str] = []
-    for ei, ai in matches:
+    for ei, _ai in matches:
         expected = fixture.expected_findings[ei]
-        actual = output.findings[ai]
-        label = (
-            f"{_finding_key(expected.path, expected.line)} ({expected.kind}): "
-            f"{expected.description} -- matched by {actual.title!r}"
+        true_positives.append(
+            f"{_finding_key(expected.path, expected.line)} (kind={expected.controlled_kind}): matched"
         )
-        true_positives.append(label)
 
     false_negatives: list[str] = []
     for ei in unmatched_expected:
         expected = fixture.expected_findings[ei]
-        label = f"{_finding_key(expected.path, expected.line)} ({expected.kind}): {expected.description}"
-        false_negatives.append(label)
+        false_negatives.append(
+            f"{_finding_key(expected.path, expected.line)} (kind={expected.controlled_kind}): {expected.description}"
+        )
 
     non_finding_keys = {_finding_key(nf.path, nf.line) for nf in fixture.expected_non_findings}
 
@@ -714,12 +716,18 @@ def evaluate_fixture(fixture: Fixture, output: ModelOutput) -> FixtureResult:
     for ai in unmatched_actual:
         finding = output.findings[ai]
         key = _finding_key(finding.path, finding.line)
-        label = f"{key}: {finding.title}"
+        adj_kind = finding.adjudication.controlled_kind or "unadjudicated"
+        label = f"{key} (kind={adj_kind}): {finding.title}"
         if key in non_finding_keys:
             reason = next(nf.reason for nf in fixture.expected_non_findings if _finding_key(nf.path, nf.line) == key)
             non_finding_violations.append(f"{label} -- must NOT be flagged: {reason}")
         else:
             false_positives.append(label)
+
+    # Pending captures: suppress relevance metrics (Contract 3)
+    if is_pending:
+        true_positives = []
+        false_negatives = []
 
     return FixtureResult(
         fixture_id=fixture.id,
@@ -729,15 +737,211 @@ def evaluate_fixture(fixture: Fixture, output: ModelOutput) -> FixtureResult:
         false_positives=false_positives,
         false_negatives=false_negatives,
         non_finding_violations=non_finding_violations,
-        provenance_type=fixture.provenance.type,
-        stale=is_stale,
+        provenance_type=prov.type,
+        adjudication_status=prov.adjudication_status,
+        stale=not prompt_hash_match or not input_hash_match,
         staleness_note=staleness_note,
+        input_hash_match=input_hash_match,
+        prompt_hash_match=prompt_hash_match,
     )
 
 
 def evaluate_all(fixtures: list[Fixture]) -> list[FixtureResult]:
     """Evaluate all fixtures against their recorded outputs."""
     return [evaluate_fixture(f, f.recorded_output) for f in fixtures]
+
+
+# ---------------------------------------------------------------------------
+# Capture format (Contract 2, 3, 5, 6, 7)
+# ---------------------------------------------------------------------------
+
+
+def save_capture(
+    fixture: Fixture,
+    output: ModelOutput,
+    *,
+    provenance_type: ProvenanceType,
+    requested_model: str,
+    returned_model: str | None,
+    capture_dir: Path,
+) -> Path:
+    """Atomically save a validated model response as a capture file.
+
+    Contract 7: Only the validated live path passes provenance_type="measured".
+    The simulated path passes "simulated". No CLI parameter can promote a
+    simulation to measured -- the caller (run_live vs run_simulated) determines
+    the provenance type, and it is not exposed as a CLI argument.
+
+    Contract 3: New captures start with adjudication_status="pending".
+    A new capture invalidates the previous adjudication by overwriting the
+    capture file (which contained the previous adjudication).
+    """
+    capture_dir.mkdir(parents=True, exist_ok=True)
+
+    prompt_sha256 = {fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)}
+    input_sha256 = compute_input_sha256(fixture)
+
+    capture = {
+        "format_version": CAPTURE_FORMAT_VERSION,
+        "fixture_id": fixture.id,
+        "captured_at": datetime.now(UTC).isoformat(),
+        "provenance": {
+            "type": provenance_type,
+            "requested_model": requested_model,
+            "returned_model": returned_model,
+            "prompt_sha256": prompt_sha256,
+            "input_sha256": input_sha256,
+            "adjudication_status": "pending",
+        },
+        "response": {
+            "verdict": output.verdict,
+            "summary": output.summary,
+            "findings": [
+                {
+                    "title": f.title,
+                    "priority": f.priority,
+                    "path": f.path,
+                    "line": f.line,
+                    "explanation": f.explanation,
+                    "severity": f.severity,
+                    "cwe": f.cwe,
+                    "suggestion": f.suggestion,
+                }
+                for f in output.findings
+            ],
+            "coverage_limits": output.coverage_limits,
+        },
+        "adjudication": {
+            "status": "pending",
+            "findings": [{"index": i, "controlled_kind": None} for i in range(len(output.findings))],
+        },
+    }
+
+    capture_path = capture_dir / f"{fixture.id}.capture.json"
+    tmp_path = capture_dir / f".{fixture.id}.capture.json.tmp"
+    tmp_path.write_text(json.dumps(capture, indent=2) + "\n", encoding="utf-8")
+    tmp_path.rename(capture_path)
+    return capture_path
+
+
+def load_capture(path: Path) -> tuple[ModelOutput, CaptureProvenance, dict[str, Any]]:
+    """Load a capture file. Returns (output, provenance, raw_capture)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    version = raw.get("format_version", 1)
+    if version not in (1, CAPTURE_FORMAT_VERSION):
+        raise ValueError(f"unsupported capture format version: {version}")
+
+    if version == 1:
+        # Legacy format compatibility
+        output = _parse_model_output(raw["output"])
+        prov = CaptureProvenance(
+            type=raw.get("provenance", {}).get("type", "synthetic"),
+            captured_at=raw.get("captured_at", ""),
+            requested_model=raw.get("provenance", {}).get("model", ""),
+            returned_model=None,
+            prompt_sha256=raw.get("provenance", {}).get("prompt_hashes", {}),
+            input_sha256="",
+            adjudication_status="adjudicated",
+        )
+        return output, prov, raw
+
+    # Version 2 format
+    output = _parse_model_output(raw["response"])
+    prov_raw = raw["provenance"]
+    prov = CaptureProvenance(
+        type=prov_raw["type"],
+        captured_at=raw["captured_at"],
+        requested_model=prov_raw["requested_model"],
+        returned_model=prov_raw.get("returned_model"),
+        prompt_sha256=prov_raw["prompt_sha256"],
+        input_sha256=prov_raw["input_sha256"],
+        adjudication_status=prov_raw["adjudication_status"],
+    )
+
+    # Apply adjudication to findings
+    adj_raw = raw.get("adjudication", {})
+    if adj_raw.get("status") == "adjudicated":
+        for finding_adj in adj_raw.get("findings", []):
+            idx = finding_adj["index"]
+            if 0 <= idx < len(output.findings):
+                output.findings[idx].adjudication = Adjudication(
+                    status="adjudicated",
+                    controlled_kind=finding_adj.get("controlled_kind"),
+                    adjudicated_at=adj_raw.get("adjudicated_at"),
+                    adjudicated_by=adj_raw.get("adjudicated_by"),
+                    notes=finding_adj.get("notes"),
+                )
+
+    return output, prov, raw
+
+
+def adjudicate_capture(
+    capture_path: Path,
+    controlled_kinds: list[str | None],
+    *,
+    adjudicated_by: str,
+    notes: str | None = None,
+) -> None:
+    """Apply human adjudication to a capture file (Contract 1, 3).
+
+    controlled_kinds: list of controlled kind strings (or None for "other"),
+    one per finding in the capture, in order. Titles/explanations are NOT
+    modified -- adjudication is stored as a separate field.
+    """
+    raw = json.loads(capture_path.read_text(encoding="utf-8"))
+    if raw.get("format_version") != CAPTURE_FORMAT_VERSION:
+        raise ValueError("adjudication requires format_version 2 captures")
+
+    findings = raw["response"]["findings"]
+    if len(controlled_kinds) != len(findings):
+        raise ValueError(f"controlled_kinds count {len(controlled_kinds)} != findings count {len(findings)}")
+
+    raw["adjudication"] = {
+        "status": "adjudicated",
+        "adjudicated_at": datetime.now(UTC).isoformat(),
+        "adjudicated_by": adjudicated_by,
+        "findings": [{"index": i, "controlled_kind": kind, "notes": notes} for i, kind in enumerate(controlled_kinds)],
+    }
+    raw["provenance"]["adjudication_status"] = "adjudicated"
+
+    tmp_path = capture_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    tmp_path.rename(capture_path)
+
+
+def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureResult]:
+    """Replay saved captures. Blocks on prompt/input hash divergence (Contract 5)."""
+    results = []
+    for fixture in fixtures:
+        capture_path = capture_dir / f"{fixture.id}.capture.json"
+        if not capture_path.exists():
+            print(f"error: no capture for {fixture.id} at {capture_path}", file=sys.stderr)
+            sys.exit(2)
+        output, prov, _ = load_capture(capture_path)
+
+        # Contract 5: hash divergence blocks replay
+        current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
+        recorded_prompt_hash = prov.prompt_sha256.get(fixture.prompt_path.name, "")
+        if recorded_prompt_hash and current_prompt_hash != recorded_prompt_hash:
+            print(
+                f"error: {fixture.id}: prompt SHA-256 diverged -- replay blocked",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        current_input_hash = compute_input_sha256(fixture)
+        if prov.input_sha256 and current_input_hash != prov.input_sha256:
+            print(
+                f"error: {fixture.id}: fixture input SHA-256 diverged -- replay blocked",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        prov_type = prov.type
+        adj_status = prov.adjudication_status
+        print(f"  Replaying {fixture.id} (type={prov_type}, adjudication={adj_status})...", file=sys.stderr)
+        results.append(evaluate_fixture(fixture, output, provenance=prov))
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -751,41 +955,56 @@ def _bar(value: float, width: int = 20) -> str:
 
 
 def print_report(results: list[FixtureResult], *, title: str = "Prompt Regression Report") -> None:
-    """Print a human-readable per-fixture and global report."""
     print(f"\n{'=' * 72}")
     print(f"  {title}")
     print(f"{'=' * 72}\n")
 
-    # Provenance summary
-    synthetic_count = sum(1 for r in results if r.provenance_type == "synthetic")
-    measured_count = sum(1 for r in results if r.provenance_type == "measured")
-    stale_count = sum(1 for r in results if r.stale)
-    print(f"  Provenance: {synthetic_count} synthetic, {measured_count} measured, {stale_count} stale")
-    if synthetic_count > 0:
-        print(f"  WARNING: {synthetic_count} fixture(s) use SYNTHETIC (authored) recordings.")
-        print("           Metrics reflect authored expectations, not measured model behavior.")
-    if stale_count > 0:
-        print(f"  WARNING: {stale_count} fixture(s) have STALE recordings (prompt changed since capture).")
+    synthetic = sum(1 for r in results if r.provenance_type == "synthetic")
+    simulated = sum(1 for r in results if r.provenance_type == "simulated")
+    measured = sum(1 for r in results if r.provenance_type == "measured")
+    pending = sum(1 for r in results if r.is_pending)
+    stale = sum(1 for r in results if r.stale)
+
+    print(f"  Provenance: {synthetic} synthetic, {simulated} simulated, {measured} measured")
+    print(f"  Adjudication: {pending} pending, {len(results) - pending} adjudicated")
+    if stale:
+        print(f"  WARNING: {stale} fixture(s) have hash divergence (stale)")
+    if synthetic > 0:
+        print("  WARNING: synthetic recordings -- metrics reflect authored expectations,")
+        print("           not measured model behavior.")
+    if pending > 0:
+        print("  NOTE: pending captures produce no relevance metric (awaiting adjudication).")
     print()
 
-    # Per-fixture results
     for result in results:
-        status = "PASS" if result.fp_count == 0 and result.fn_count == 0 else "FAIL"
+        if result.is_pending:
+            status = "PENDING"
+        elif result.fp_count == 0 and result.fn_count == 0:
+            status = "PASS"
+        else:
+            status = "FAIL"
+
         flags = []
-        if result.provenance_type == "synthetic":
-            flags.append("synthetic")
+        if result.provenance_type != "measured":
+            flags.append(result.provenance_type)
+        if result.is_pending:
+            flags.append("pending")
         if result.stale:
             flags.append("STALE")
         flag_str = f"  [{', '.join(flags)}]" if flags else ""
+
         print(f"  [{status}] {result.fixture_id}  (mode={result.mode}, category={result.category}){flag_str}")
-        print(
-            f"         TP={result.tp_count}  FP={result.fp_count}  FN={result.fn_count}  "
-            f"precision={result.precision:.2f}  recall={result.recall:.2f}"
-        )
+        if result.is_pending:
+            print("         (pending adjudication -- no relevance metric)")
+        else:
+            print(
+                f"         TP={result.tp_count}  FP={result.fp_count}  FN={result.fn_count}  "
+                f"precision={result.precision:.2f}  recall={result.recall:.2f}"
+            )
         if result.stale and result.staleness_note:
             print(f"         ! stale: {result.staleness_note}")
         for label in result.true_positives:
-            print(f"         + expected  {label}")
+            print(f"         + matched   {label}")
         for label in result.false_negatives:
             print(f"         - MISSED    {label}")
         for label in result.false_positives:
@@ -794,10 +1013,11 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
             print(f"         ! FORBIDDEN  {label}")
         print()
 
-    # Global metrics
-    total_tp = sum(r.tp_count for r in results)
-    total_fp = sum(r.fp_count for r in results)
-    total_fn = sum(r.fn_count for r in results)
+    # Global metrics (excluding pending captures from relevance metrics)
+    scored = [r for r in results if not r.is_pending]
+    total_tp = sum(r.tp_count for r in scored)
+    total_fp = sum(r.fp_count for r in scored)
+    total_fn = sum(r.fn_count for r in scored)
 
     global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
     global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
@@ -807,45 +1027,44 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
         else 0.0
     )
 
-    # Per-category breakdown
     categories: dict[str, list[FixtureResult]] = {}
-    for r in results:
+    for r in scored:
         categories.setdefault(r.category, []).append(r)
 
     print(f"  {'-' * 68}")
-    print(f"  GLOBAL METRICS ({len(results)} fixtures)")
+    print(f"  GLOBAL METRICS ({len(scored)} scored, {len(results) - len(scored)} pending)")
     print(f"  {'-' * 68}")
-    print(f"    True positives  (relevance):       {total_tp}")
-    print(f"    False positives (noise):           {total_fp}")
-    print(f"    False negatives (missed):          {total_fn}")
+    print(f"    True positives:  {total_tp}")
+    print(f"    False positives: {total_fp}")
+    print(f"    False negatives: {total_fn}")
     print()
     print(f"    Precision:  {global_precision:.3f}  {_bar(global_precision)}")
     print(f"    Recall:     {global_recall:.3f}  {_bar(global_recall)}")
     print(f"    F1:         {global_f1:.3f}  {_bar(global_f1)}")
     print()
 
-    print(f"  {'-' * 68}")
-    print("  BY CATEGORY")
-    print(f"  {'-' * 68}")
-    for category in sorted(categories):
-        cat_results = categories[category]
-        cat_tp = sum(r.tp_count for r in cat_results)
-        cat_fp = sum(r.fp_count for r in cat_results)
-        cat_fn = sum(r.fn_count for r in cat_results)
-        cat_p = cat_tp / (cat_tp + cat_fp) if (cat_tp + cat_fp) > 0 else 1.0
-        cat_r = cat_tp / (cat_tp + cat_fn) if (cat_tp + cat_fn) > 0 else 1.0
-        print(
-            f"    {category:<20s}  fixtures={len(cat_results)}  "
-            f"TP={cat_tp} FP={cat_fp} FN={cat_fn}  P={cat_p:.2f} R={cat_r:.2f}"
-        )
-    print()
+    if categories:
+        print(f"  {'-' * 68}")
+        print("  BY CATEGORY")
+        print(f"  {'-' * 68}")
+        for category in sorted(categories):
+            cat_results = categories[category]
+            cat_tp = sum(r.tp_count for r in cat_results)
+            cat_fp = sum(r.fp_count for r in cat_results)
+            cat_fn = sum(r.fn_count for r in cat_results)
+            cat_p = cat_tp / (cat_tp + cat_fp) if (cat_tp + cat_fp) > 0 else 1.0
+            cat_r = cat_tp / (cat_tp + cat_fn) if (cat_tp + cat_fn) > 0 else 1.0
+            print(
+                f"    {category:<20s}  fixtures={len(cat_results)}  "
+                f"TP={cat_tp} FP={cat_fp} FN={cat_fn}  P={cat_p:.2f} R={cat_r:.2f}"
+            )
+        print()
 
-    # Overall verdict
-    all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in results)
+    all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in scored)
     if all_pass:
-        print(f"  RESULT: PASS -- all {len(results)} fixtures match expectations.")
+        print(f"  RESULT: PASS -- all {len(scored)} scored fixtures match expectations.")
     else:
-        failed = [r.fixture_id for r in results if r.fp_count > 0 or r.fn_count > 0]
+        failed = [r.fixture_id for r in scored if r.fp_count > 0 or r.fn_count > 0]
         print(f"  RESULT: FAIL -- {len(failed)} fixture(s) with mismatches: {', '.join(failed)}")
     print()
 
@@ -856,10 +1075,10 @@ def build_report_json(
     *,
     prompt_hashes: dict[str, str],
 ) -> dict[str, Any]:
-    """Build the machine-readable report dict (used for baseline)."""
-    total_tp = sum(r.tp_count for r in results)
-    total_fp = sum(r.fp_count for r in results)
-    total_fn = sum(r.fn_count for r in results)
+    scored = [r for r in results if not r.is_pending]
+    total_tp = sum(r.tp_count for r in scored)
+    total_fp = sum(r.fp_count for r in scored)
+    total_fn = sum(r.fn_count for r in scored)
 
     global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
     global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
@@ -870,7 +1089,7 @@ def build_report_json(
     )
 
     categories: dict[str, dict[str, Any]] = {}
-    for r in results:
+    for r in scored:
         cat = categories.setdefault(r.category, {"fixtures": 0, "tp": 0, "fp": 0, "fn": 0})
         cat["fixtures"] += 1
         cat["tp"] += r.tp_count
@@ -882,26 +1101,21 @@ def build_report_json(
         cat_data["precision"] = round(tp / (tp + fp), 4) if (tp + fp) > 0 else 1.0
         cat_data["recall"] = round(tp / (tp + fn), 4) if (tp + fn) > 0 else 1.0
 
-    synthetic_count = sum(1 for r in results if r.provenance_type == "synthetic")
-    measured_count = sum(1 for r in results if r.provenance_type == "measured")
-    stale_count = sum(1 for r in results if r.stale)
-
     return {
-        "version": 2,
+        "version": 3,
         "generated_at": datetime.now(UTC).isoformat(),
         "prompts": prompt_hashes,
         "provenance_summary": {
-            "synthetic": synthetic_count,
-            "measured": measured_count,
-            "stale": stale_count,
-            "warning": (
-                "Metrics include synthetic (authored) recordings and do not represent measured model behavior."
-                if synthetic_count > 0
-                else None
-            ),
+            "synthetic": sum(1 for r in results if r.provenance_type == "synthetic"),
+            "simulated": sum(1 for r in results if r.provenance_type == "simulated"),
+            "measured": sum(1 for r in results if r.provenance_type == "measured"),
+            "pending": sum(1 for r in results if r.is_pending),
+            "stale": sum(1 for r in results if r.stale),
         },
         "summary": {
             "fixtures": len(results),
+            "scored": len(scored),
+            "pending": len(results) - len(scored),
             "true_positives": total_tp,
             "false_positives": total_fp,
             "false_negatives": total_fn,
@@ -916,8 +1130,11 @@ def build_report_json(
                 "category": r.category,
                 "mode": r.mode,
                 "provenance_type": r.provenance_type,
+                "adjudication_status": r.adjudication_status,
                 "stale": r.stale,
                 "staleness_note": r.staleness_note,
+                "input_hash_match": r.input_hash_match,
+                "prompt_hash_match": r.prompt_hash_match,
                 "tp": r.tp_count,
                 "fp": r.fp_count,
                 "fn": r.fn_count,
@@ -934,7 +1151,6 @@ def build_report_json(
 
 
 def compute_prompt_hashes(fixtures: list[Fixture]) -> dict[str, str]:
-    """Compute SHA-256 hashes of the prompt files covered by the corpus."""
     hashes: dict[str, str] = {}
     seen: set[Path] = set()
     for fixture in fixtures:
@@ -943,12 +1159,12 @@ def compute_prompt_hashes(fixtures: list[Fixture]) -> dict[str, str]:
             continue
         seen.add(path)
         if path.exists():
-            hashes[path.name] = compute_prompt_hash(path)
+            hashes[path.name] = compute_prompt_sha256(path)
     return hashes
 
 
 # ---------------------------------------------------------------------------
-# Baseline comparison (Finding 5)
+# Baseline comparison (preserved: relative regression semantics)
 # ---------------------------------------------------------------------------
 
 
@@ -960,15 +1176,8 @@ def compare_with_baseline(
 ) -> tuple[list[str], list[str]]:
     """Compare current metrics against a baseline.
 
-    Returns (regressions, notes).
-
-    regressions: relative degradations vs baseline (always failures).
-    notes: informational observations (e.g. strict-mode perfect-score gaps).
-
-    When strict=False (default), only relative regressions are reported:
-    a fixture that had FP=1 in the baseline and still has FP=1 is NOT a
-    regression. When strict=True, any FP/FN at all is also reported as a
-    regression (perfect-score requirement).
+    Returns (regressions, notes). Default mode only flags relative
+    regressions. Strict mode also notes unchanged imperfect scores.
     """
     regressions: list[str] = []
     notes: list[str] = []
@@ -977,15 +1186,12 @@ def compare_with_baseline(
     base = baseline["summary"]
 
     if cur["precision"] < base["precision"]:
-        regressions.append(
-            f"Precision regressed: {base['precision']:.4f} -> {cur['precision']:.4f} (more false positives)"
-        )
+        regressions.append(f"Precision regressed: {base['precision']:.4f} -> {cur['precision']:.4f}")
     if cur["recall"] < base["recall"]:
-        regressions.append(f"Recall regressed: {base['recall']:.4f} -> {cur['recall']:.4f} (more missed findings)")
+        regressions.append(f"Recall regressed: {base['recall']:.4f} -> {cur['recall']:.4f}")
     if cur["f1"] < base["f1"]:
         regressions.append(f"F1 regressed: {base['f1']:.4f} -> {cur['f1']:.4f}")
 
-    # Per-fixture comparison: only relative regressions unless strict
     base_fixtures = {f["id"]: f for f in baseline.get("fixtures", [])}
     for cur_fixture in current.get("fixtures", []):
         fid = cur_fixture["id"]
@@ -1003,7 +1209,6 @@ def compare_with_baseline(
             if cur_fixture["fp"] > 0 and cur_fixture["fp"] == base_fixture["fp"]:
                 notes.append(f"{fid}: still has {cur_fixture['fp']} FP (strict mode)")
 
-    # Provenance changes
     cur_prov = current.get("provenance_summary", {})
     base_prov = baseline.get("provenance_summary", {})
     if cur_prov.get("stale", 0) > base_prov.get("stale", 0):
@@ -1013,18 +1218,15 @@ def compare_with_baseline(
 
 
 # ---------------------------------------------------------------------------
-# Live mode (Finding 2: reuse worker chain, fix mistralai imports)
+# Model context rendering (preserved: neutral, no leaks)
 # ---------------------------------------------------------------------------
 
 
 def render_context_text(fixture: Fixture) -> str:
-    """Render the user-message context text for a fixture, mirroring the worker.
+    """Render the user-message context text for a fixture.
 
-    IMPORTANT: The fixture's `id`, `description`, and `expected` blocks are
-    NOT included here. They contain expected-answer leakage and must never be
-    sent to the model. The PR title uses a neutral opaque identifier so the
-    fixture name (which encodes the expected diagnosis) cannot leak into the
-    model context. Only the diff input is rendered.
+    Fixture IDs, descriptions, and expected blocks are NEVER included.
+    The PR title uses a neutral opaque identifier.
     """
     parts: list[str] = [
         "Repository: fixture/repo",
@@ -1060,20 +1262,65 @@ def render_context_text(fixture: Fixture) -> str:
 
 
 def _range_start_end(r: Any) -> tuple[int, int]:
-    """Extract (start, end) from a LineRange-like object or tuple."""
     if hasattr(r, "start") and hasattr(r, "end"):
         return int(r.start), int(r.end)
     return int(r[0]), int(r[1])
 
 
-def run_live(fixture: Fixture) -> ModelOutput:
-    """Run a fixture against the live Mistral API using the worker's code path.
+# ---------------------------------------------------------------------------
+# Live and simulated modes
+# ---------------------------------------------------------------------------
 
-    Reuses the same chain as activities.py analyze_review:
-    render_prompt -> ChatCompletionRequest -> chat.parse_async(ReviewAnalysis)
-    -> validate_analysis.
 
-    Requires MISTRAL_API_KEY. Never run in CI.
+def _build_changed_files(fixture: Fixture) -> list[Any]:
+    """Build ChangedFile list for validate_analysis."""
+    files: list[Any] = []
+    for f in fixture.files:
+        ranges = parse_new_line_ranges(f.patch)
+        files.append(
+            ChangedFile(
+                path=f.path,
+                status=f.status,
+                new_line_ranges=[LineRange(start=s, end=e) for s, e in [_range_start_end(r) for r in ranges]],
+                patch_available=bool(f.patch),
+                context_included=True,
+                content_included=bool(f.content),
+            )
+        )
+    return files
+
+
+def _output_from_validated(validated: Any) -> ModelOutput:
+    """Convert a validated ReviewAnalysis to ModelOutput.
+
+    Adjudication starts as pending for all findings.
+    """
+    return ModelOutput(
+        verdict=validated.verdict,
+        summary=validated.summary,
+        findings=[
+            RecordedFinding(
+                title=f.title,
+                priority=f.priority,
+                path=f.path,
+                line=f.line,
+                explanation=f.explanation,
+                severity=f.severity,
+                cwe=f.cwe,
+                suggestion=f.suggestion,
+                adjudication=Adjudication(status="pending"),
+            )
+            for f in validated.findings
+        ],
+        coverage_limits=list(validated.coverage_limits),
+    )
+
+
+def run_live(fixture: Fixture) -> tuple[ModelOutput, str, str | None]:
+    """Run a fixture against the live Mistral API.
+
+    Returns (output, requested_model, returned_model).
+    returned_model is None when the SDK does not supply it (Contract 6).
     """
     import os
 
@@ -1082,7 +1329,6 @@ def run_live(fixture: Fixture) -> ModelOutput:
         print("error: MISTRAL_API_KEY is required for live mode", file=sys.stderr)
         sys.exit(2)
 
-    # Ensure worker code is importable for the shared validation chain.
     _try_import_worker()
 
     try:
@@ -1093,27 +1339,16 @@ def run_live(fixture: Fixture) -> ModelOutput:
             get_mistral_client,
         )
     except ImportError:
-        print(
-            "error: live mode requires mistralai-workflows[mistralai] (the same",
-            file=sys.stderr,
-        )
-        print(
-            "       dependency the worker uses). Run via: bash tools/uv.sh run --no-sync \\",
-            file=sys.stderr,
-        )
-        print("       python3 tests/regression/prompts/harness.py --live", file=sys.stderr)
+        print("error: live mode requires mistralai-workflows[mistralai]", file=sys.stderr)
         sys.exit(2)
 
     if not _worker_available:
-        print("error: live mode requires the worker package for ReviewAnalysis/validate_analysis", file=sys.stderr)
-        print(
-            "       run via: bash tools/uv.sh run --no-sync python3 tests/regression/prompts/harness.py --live",
-            file=sys.stderr,
-        )
+        print("error: live mode requires the worker package", file=sys.stderr)
         sys.exit(2)
 
-    prompt_path = fixture.prompt_path
-    template = prompt_path.read_text(encoding="utf-8")
+    REQUESTED_MODEL = "mistral-5-flash"
+
+    template = fixture.prompt_path.read_text(encoding="utf-8")
     system_prompt = render_prompt(
         template,
         {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"},
@@ -1121,7 +1356,7 @@ def run_live(fixture: Fixture) -> ModelOutput:
     context_text = render_context_text(fixture)
 
     request = ChatCompletionRequest(
-        model="mistral-5-flash",
+        model=REQUESTED_MODEL,
         messages=[
             SystemMessage(content=system_prompt),
             UserMessage(content=context_text),
@@ -1146,54 +1381,18 @@ def run_live(fixture: Fixture) -> ModelOutput:
     if analysis is None:
         raise ValueError("No parsed response from Mistral")
 
-    # Build ChangedFile list for validate_analysis, same as the worker does.
-    files: list[Any] = []
-    for f in fixture.files:
-        ranges = parse_new_line_ranges(f.patch)
-        files.append(
-            ChangedFile(
-                path=f.path,
-                status=f.status,
-                new_line_ranges=[LineRange(start=s, end=e) for s, e in [_range_start_end(r) for r in ranges]],
-                patch_available=bool(f.patch),
-                context_included=True,
-                content_included=bool(f.content),
-            )
-        )
-
+    files = _build_changed_files(fixture)
     validated = validate_analysis(analysis, files, max_findings=100)
 
-    return ModelOutput(
-        verdict=validated.verdict,
-        summary=validated.summary,
-        findings=[
-            RecordedFinding(
-                title=f.title,
-                priority=f.priority,
-                path=f.path,
-                line=f.line,
-                explanation=f.explanation,
-                severity=f.severity,
-                cwe=f.cwe,
-                suggestion=f.suggestion,
-            )
-            for f in validated.findings
-        ],
-        coverage_limits=list(validated.coverage_limits),
-    )
+    # Contract 6: returned_model stays null when SDK does not supply it.
+    # The Mistral SDK response may have a 'model' field; use it if present.
+    returned_model = getattr(response, "model", None)
 
-
-# ---------------------------------------------------------------------------
-# Simulated client for testing the live path without API cost (Finding 2)
-# ---------------------------------------------------------------------------
+    return _output_from_validated(validated), REQUESTED_MODEL, returned_model
 
 
 class SimulatedMistralClient:
-    """A simulated Mistral client that returns a fixture's recorded output.
-
-    Used to test the live-mode code path (prompt rendering, response parsing,
-    validate_analysis chain) without making real API calls.
-    """
+    """Simulated client returning a fixture's recorded output."""
 
     def __init__(self, fixture: Fixture) -> None:
         self.fixture = fixture
@@ -1205,7 +1404,6 @@ class _SimulatedChat:
         self.fixture = fixture
 
     async def parse_async(self, *, response_format: Any, **kwargs: Any) -> Any:
-        """Return a simulated response wrapping the fixture's recorded output."""
         recorded = self.fixture.recorded_output
         findings = [
             {
@@ -1230,38 +1428,36 @@ class _SimulatedChat:
         )
 
         class _Message:
-            def __init__(self, parsed: Any) -> None:
-                self.parsed = parsed
+            def __init__(self, p: Any) -> None:
+                self.parsed = p
 
         class _Choice:
-            def __init__(self, parsed: Any) -> None:
-                self.message = _Message(parsed)
+            def __init__(self, p: Any) -> None:
+                self.message = _Message(p)
 
         class _Response:
-            def __init__(self, parsed: Any) -> None:
-                self.choices = [_Choice(parsed)]
+            def __init__(self, p: Any) -> None:
+                self.choices = [_Choice(p)]
+                self.model = None  # Simulated: SDK does not supply returned_model
 
         return _Response(parsed)
 
 
-def run_simulated(fixture: Fixture) -> ModelOutput:
-    """Run a fixture through the live-mode code path with a simulated client.
+def run_simulated(fixture: Fixture) -> tuple[ModelOutput, str, str | None]:
+    """Run through the live code path with a simulated client.
 
-    This exercises prompt rendering, response parsing, and the
-    validate_analysis chain without any API cost. Used in tests.
+    Returns (output, requested_model, returned_model).
+    Provenance type is "simulated" -- never "measured" (Contract 7).
     """
     _try_import_worker()
     if not _worker_available:
         raise RuntimeError("simulated mode requires the worker package")
 
-    prompt_path = fixture.prompt_path
-    template = prompt_path.read_text(encoding="utf-8")
-    system_prompt = render_prompt(
-        template,
-        {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"},
-    )
-    _ = system_prompt  # rendered but not sent anywhere in simulation
-    _ = render_context_text(fixture)
+    REQUESTED_MODEL = "mistral-5-flash"
+
+    template = fixture.prompt_path.read_text(encoding="utf-8")
+    render_prompt(template, {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"})
+    render_context_text(fixture)
 
     client = SimulatedMistralClient(fixture)
     import asyncio
@@ -1269,130 +1465,11 @@ def run_simulated(fixture: Fixture) -> ModelOutput:
     response = asyncio.run(client.chat.parse_async(response_format=ReviewAnalysis))
     analysis = response.choices[0].message.parsed
 
-    files: list[Any] = []
-    for f in fixture.files:
-        ranges = parse_new_line_ranges(f.patch)
-        files.append(
-            ChangedFile(
-                path=f.path,
-                status=f.status,
-                new_line_ranges=[LineRange(start=s, end=e) for s, e in [_range_start_end(r) for r in ranges]],
-                patch_available=bool(f.patch),
-                context_included=True,
-                content_included=bool(f.content),
-            )
-        )
-
+    files = _build_changed_files(fixture)
     validated = validate_analysis(analysis, files, max_findings=100)
 
-    return ModelOutput(
-        verdict=validated.verdict,
-        summary=validated.summary,
-        findings=[
-            RecordedFinding(
-                title=f.title,
-                priority=f.priority,
-                path=f.path,
-                line=f.line,
-                explanation=f.explanation,
-                severity=f.severity,
-                cwe=f.cwe,
-                suggestion=f.suggestion,
-            )
-            for f in validated.findings
-        ],
-        coverage_limits=list(validated.coverage_limits),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Atomic capture format (Finding 2: deterministic, honestly provenance-tracked)
-# ---------------------------------------------------------------------------
-
-
-def save_capture(
-    fixture: Fixture,
-    output: ModelOutput,
-    *,
-    provenance_type: Literal["measured", "simulated"],
-    model: str,
-    capture_dir: Path,
-) -> Path:
-    """Atomically save a validated model response as a capture file.
-
-    The capture is written to a temporary file first, then renamed into place
-    (atomic on POSIX). Provenance is set to "measured" only for real API
-    captures that passed validation; simulated captures are explicitly labeled
-    "simulated" and must never be treated as measured.
-
-    Returns the path to the saved capture file.
-    """
-    capture_dir.mkdir(parents=True, exist_ok=True)
-    capture = {
-        "format_version": 1,
-        "fixture_id": fixture.id,
-        "captured_at": datetime.now(UTC).isoformat(),
-        "provenance": {
-            "type": provenance_type,
-            "model": model,
-            "prompt_hashes": {fixture.prompt_path.name: compute_prompt_hash(fixture.prompt_path)},
-        },
-        "output": {
-            "verdict": output.verdict,
-            "summary": output.summary,
-            "findings": [
-                {
-                    "title": f.title,
-                    "priority": f.priority,
-                    "path": f.path,
-                    "line": f.line,
-                    "explanation": f.explanation,
-                    "severity": f.severity,
-                    "cwe": f.cwe,
-                    "suggestion": f.suggestion,
-                }
-                for f in output.findings
-            ],
-            "coverage_limits": output.coverage_limits,
-        },
-    }
-    capture_path = capture_dir / f"{fixture.id}.capture.json"
-    tmp_path = capture_dir / f".{fixture.id}.capture.json.tmp"
-    tmp_path.write_text(json.dumps(capture, indent=2) + "\n", encoding="utf-8")
-    tmp_path.rename(capture_path)
-    return capture_path
-
-
-def load_capture(path: Path) -> tuple[ModelOutput, dict[str, Any]]:
-    """Load a previously captured model response for replay.
-
-    Returns (model_output, capture_metadata). The metadata includes the
-    provenance block so callers can verify the capture type.
-    """
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if raw.get("format_version") != 1:
-        raise ValueError(f"unsupported capture format version: {raw.get('format_version')}")
-    output = _parse_model_output(raw["output"])
-    return output, raw
-
-
-def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureResult]:
-    """Replay saved captures against fixtures instead of live/recorded outputs.
-
-    Used to verify capture format round-trips and to re-evaluate saved
-    responses without API cost.
-    """
-    results = []
-    for fixture in fixtures:
-        capture_path = capture_dir / f"{fixture.id}.capture.json"
-        if not capture_path.exists():
-            print(f"error: no capture found for {fixture.id} at {capture_path}", file=sys.stderr)
-            sys.exit(2)
-        output, meta = load_capture(capture_path)
-        prov_type = meta.get("provenance", {}).get("type", "unknown")
-        print(f"  Replaying {fixture.id} (capture provenance: {prov_type})...", file=sys.stderr)
-        results.append(evaluate_fixture(fixture, output))
-    return results
+    returned_model = getattr(response, "model", None)
+    return _output_from_validated(validated), REQUESTED_MODEL, returned_model
 
 
 # ---------------------------------------------------------------------------
@@ -1406,59 +1483,29 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
+    parser.add_argument("--live", action="store_true", help="Live API mode (requires MISTRAL_API_KEY)")
+    parser.add_argument("--simulated", action="store_true", help="Simulated client mode (no API cost)")
+    parser.add_argument("--write-baseline", metavar="PATH", help="Write baseline JSON to PATH")
+    parser.add_argument("--compare", metavar="PATH", help="Compare against baseline at PATH")
+    parser.add_argument("--strict", action="store_true", help="With --compare: also fail on imperfect scores")
+    parser.add_argument("--fixture", metavar="ID", help="Run only the fixture with this id")
+    parser.add_argument("--check-diffs", action="store_true", help="Validate diff coherence and exit")
+    parser.add_argument("--json", action="store_true", help="Print report as JSON")
+    parser.add_argument("--capture-dir", metavar="PATH", help="Directory to save capture files")
+    parser.add_argument("--replay-dir", metavar="PATH", help="Directory to replay captures from")
     parser.add_argument(
-        "--live",
-        action="store_true",
-        help="Run against the live Mistral API (requires MISTRAL_API_KEY; costs API credits)",
+        "--adjudicate",
+        metavar="DIR",
+        help="Adjudicate pending captures in DIR (interactive: prompts for controlled kind per finding)",
     )
     parser.add_argument(
-        "--simulated",
-        action="store_true",
-        help="Run through the live-mode code path with a simulated client (no API cost)",
-    )
-    parser.add_argument(
-        "--write-baseline",
-        metavar="PATH",
-        help="Write the current results as a baseline JSON report to PATH",
-    )
-    parser.add_argument(
-        "--compare",
-        metavar="PATH",
-        help="Compare current results against a baseline JSON report at PATH",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="With --compare: also fail on any FP/FN (perfect-score requirement, not just relative regression)",
-    )
-    parser.add_argument(
-        "--fixture",
-        metavar="ID",
-        help="Run only the fixture with this id",
-    )
-    parser.add_argument(
-        "--check-diffs",
-        action="store_true",
-        help="Validate diff coherence of all fixtures and exit",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print the report as JSON instead of human-readable text",
-    )
-    parser.add_argument(
-        "--capture-dir",
-        metavar="PATH",
-        help="Directory to save atomic capture files (live/simulated mode)",
-    )
-    parser.add_argument(
-        "--replay-dir",
-        metavar="PATH",
-        help="Directory to replay saved captures from instead of running evaluation",
+        "--adjudicate-by",
+        metavar="NAME",
+        default="maintainer",
+        help="Name recorded as adjudicator (default: maintainer)",
     )
     args = parser.parse_args()
 
-    # Load fixtures
     fixtures = load_all_fixtures()
     if args.fixture:
         fixtures = [f for f in fixtures if f.id == args.fixture]
@@ -1481,60 +1528,82 @@ def main() -> int:
         print(f"Diff coherence OK: {len(fixtures)} fixtures validated.")
         return 0
 
-    # Always validate diff coherence before evaluation
     diff_errors = validate_all_diffs(fixtures)
     if diff_errors:
-        print(f"error: {len(diff_errors)} diff coherence error(s) detected:", file=sys.stderr)
+        print(f"error: {len(diff_errors)} diff coherence error(s):", file=sys.stderr)
         for e in diff_errors:
             print(f"  {e.fixture_id}/{e.path}: {e.message}", file=sys.stderr)
-        print("       run with --check-diffs for details", file=sys.stderr)
         return 2
+
+    # Adjudication mode
+    if args.adjudicate:
+        return _run_adjudication(Path(args.adjudicate), fixtures, args.adjudicate_by)
 
     # Run evaluation
     if args.replay_dir:
         print(f"Replay mode: loading captures from {args.replay_dir}...", file=sys.stderr)
         results = replay_captures(fixtures, Path(args.replay_dir))
     elif args.live:
-        print("Live mode: calling the Mistral API for each fixture...", file=sys.stderr)
+        print("Live mode: calling the Mistral API...", file=sys.stderr)
         results = []
         for fixture in fixtures:
             print(f"  Running {fixture.id}...", file=sys.stderr)
-            output = run_live(fixture)
+            output, req_model, ret_model = run_live(fixture)
             if args.capture_dir:
+                # Contract 7: only the live path passes "measured"
                 save_capture(
                     fixture,
                     output,
                     provenance_type="measured",
-                    model="mistral-5-flash",
+                    requested_model=req_model,
+                    returned_model=ret_model,
                     capture_dir=Path(args.capture_dir),
                 )
-            results.append(evaluate_fixture(fixture, output))
+            prov = CaptureProvenance(
+                type="measured",
+                captured_at=datetime.now(UTC).isoformat(),
+                requested_model=req_model,
+                returned_model=ret_model,
+                prompt_sha256={fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)},
+                input_sha256=compute_input_sha256(fixture),
+                adjudication_status="pending",
+            )
+            results.append(evaluate_fixture(fixture, output, provenance=prov))
     elif args.simulated:
-        print("Simulated mode: exercising live code path with simulated client...", file=sys.stderr)
+        print("Simulated mode: exercising live code path...", file=sys.stderr)
         _try_import_worker()
         if not _worker_available:
             print("error: simulated mode requires the worker package", file=sys.stderr)
             return 2
         results = []
         for fixture in fixtures:
-            output = run_simulated(fixture)
+            output, req_model, ret_model = run_simulated(fixture)
             if args.capture_dir:
+                # Contract 7: simulated path passes "simulated", never "measured"
                 save_capture(
                     fixture,
                     output,
                     provenance_type="simulated",
-                    model="simulated-client",
+                    requested_model=req_model,
+                    returned_model=ret_model,
                     capture_dir=Path(args.capture_dir),
                 )
-            results.append(evaluate_fixture(fixture, output))
+            prov = CaptureProvenance(
+                type="simulated",
+                captured_at=datetime.now(UTC).isoformat(),
+                requested_model=req_model,
+                returned_model=ret_model,
+                prompt_sha256={fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)},
+                input_sha256=compute_input_sha256(fixture),
+                adjudication_status="pending",
+            )
+            results.append(evaluate_fixture(fixture, output, provenance=prov))
     else:
         results = evaluate_all(fixtures)
 
-    # Build report
     prompt_hashes = compute_prompt_hashes(fixtures)
     report = build_report_json(results, fixtures, prompt_hashes=prompt_hashes)
 
-    # Output
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -1548,13 +1617,11 @@ def main() -> int:
             mode_label = "RECORDED"
         print_report(results, title=f"Prompt Regression Report ({mode_label} mode)")
 
-    # Write baseline
     if args.write_baseline:
         baseline_path = Path(args.write_baseline)
         baseline_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"Baseline written to {baseline_path}", file=sys.stderr)
 
-    # Compare with baseline
     if args.compare:
         baseline_path = Path(args.compare)
         if not baseline_path.exists():
@@ -1572,19 +1639,73 @@ def main() -> int:
                 print(f"    - {regression}", file=sys.stderr)
             return 1
         print(f"\n  BASELINE COMPARISON: OK (no regressions vs {baseline_path})", file=sys.stderr)
-        # In compare mode, exit code is determined by the comparison result,
-        # not by absolute FP/FN counts. Default: 0 for unchanged/improved.
-        # --strict additionally fails on any imperfect score.
         if args.strict:
-            has_imperfect = any(r.fp_count > 0 or r.fn_count > 0 for r in results)
+            scored = [r for r in results if not r.is_pending]
+            has_imperfect = any(r.fp_count > 0 or r.fn_count > 0 for r in scored)
             if has_imperfect:
-                print("\n  STRICT MODE: imperfect scores detected (FP/FN > 0)", file=sys.stderr)
+                print("\n  STRICT MODE: imperfect scores detected", file=sys.stderr)
                 return 1
         return 0
 
-    # Without --compare: fail on any FP/FN (default for plain recorded mode).
-    all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in results)
+    scored = [r for r in results if not r.is_pending]
+    all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in scored)
     return 0 if all_pass else 1
+
+
+def _run_adjudication(capture_dir: Path, fixtures: list[Fixture], adjudicated_by: str) -> int:
+    """Interactive adjudication of pending captures (Contract 1, 3).
+
+    Local manually administered files are trusted administrator input
+    (Contract 8). No cryptographic signature is required.
+    """
+    if not capture_dir.exists():
+        print(f"error: capture directory not found: {capture_dir}", file=sys.stderr)
+        return 2
+
+    capture_files = sorted(capture_dir.glob("*.capture.json"))
+    if not capture_files:
+        print(f"error: no capture files in {capture_dir}", file=sys.stderr)
+        return 2
+
+    # Build a map of fixture_id -> expected controlled kinds for guidance
+    fixture_map = {f.id: f for f in fixtures}
+
+    for capture_path in capture_files:
+        raw = json.loads(capture_path.read_text(encoding="utf-8"))
+        if raw.get("format_version") != CAPTURE_FORMAT_VERSION:
+            print(f"  Skipping {capture_path.name} (unsupported format version)", file=sys.stderr)
+            continue
+
+        fixture_id = raw["fixture_id"]
+        prov = raw["provenance"]
+        if prov.get("adjudication_status") == "adjudicated":
+            print(f"  {fixture_id}: already adjudicated, skipping", file=sys.stderr)
+            continue
+
+        findings = raw["response"]["findings"]
+        fixture = fixture_map.get(fixture_id)
+        expected_kinds = [ef.controlled_kind for ef in fixture.expected_findings] if fixture else []
+
+        print(f"\n  Adjudicating {fixture_id} ({len(findings)} findings)", file=sys.stderr)
+        if expected_kinds:
+            print(f"    Expected controlled kinds: {expected_kinds}", file=sys.stderr)
+
+        controlled_kinds: list[str | None] = []
+        for i, finding in enumerate(findings):
+            print(f"\n    Finding {i}: {finding['path']}:{finding['line']}", file=sys.stderr)
+            print(f"      Title: {finding['title']}", file=sys.stderr)
+            print(f"      Explanation: {finding['explanation'][:200]}...", file=sys.stderr)
+            kind = input("      Controlled kind (empty=other): ").strip()
+            controlled_kinds.append(kind if kind else None)
+
+        adjudicate_capture(
+            capture_path,
+            controlled_kinds,
+            adjudicated_by=adjudicated_by,
+        )
+        print(f"    Adjudicated {fixture_id}", file=sys.stderr)
+
+    return 0
 
 
 if __name__ == "__main__":

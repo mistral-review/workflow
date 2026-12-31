@@ -1,18 +1,21 @@
 {
-  "version": 2,
-  "generated_at": "2026-12-31T18:25:11.753786+00:00",
+  "version": 3,
+  "generated_at": "2026-12-31T18:32:58.138566+00:00",
   "prompts": {
-    "review.md": "48d894c33cbf7173",
-    "security.md": "1a9e4c83a52b04c8"
+    "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555",
+    "security.md": "1a9e4c83a52b04c894c917826f830df8d225f2dc51846439613ffc0a96852a01"
   },
   "provenance_summary": {
     "synthetic": 9,
+    "simulated": 0,
     "measured": 0,
-    "stale": 0,
-    "warning": "Metrics include synthetic (authored) recordings and do not represent measured model behavior."
+    "pending": 0,
+    "stale": 0
   },
   "summary": {
     "fixtures": 9,
+    "scored": 9,
+    "pending": 0,
     "true_positives": 6,
     "false_positives": 0,
     "false_negatives": 0,
@@ -52,8 +55,11 @@
       "category": "false-positive",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -69,8 +75,11 @@
       "category": "false-positive",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -86,8 +95,11 @@
       "category": "false-positive",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -103,15 +115,18 @@
       "category": "general",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/jobs/sync.py:12 (error-handling): Bare except with pass silently swallows all exceptions -- matched by 'Bare except silently swallows all errors'"
+        "src/jobs/sync.py:12 (kind=error-swallowing): matched"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -122,15 +137,18 @@
       "category": "general",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/services/order.py:7 (null-dereference): Null check on order removed before accessing order.items -- matched by 'Null dereference on order.items after removing null check'"
+        "src/services/order.py:7 (kind=null-dereference): matched"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -141,15 +159,18 @@
       "category": "general",
       "mode": "general",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/utils/report.py:5 (resource-leak): File opened without context manager; handle leaks if json.dump raises -- matched by 'File handle leak when json.dump raises'"
+        "src/utils/report.py:5 (kind=resource-leak): matched"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -160,15 +181,18 @@
       "category": "security",
       "mode": "security",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/api/admin.py:11 (authorization): Admin-only endpoint lost its is_admin authorization check -- matched by 'Missing authorization check on user deletion endpoint'"
+        "src/api/admin.py:11 (kind=authorization): matched"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -179,15 +203,18 @@
       "category": "security",
       "mode": "security",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/services/payment.py:5 (secrets): API key hardcoded in source code instead of read from environment -- matched by 'Hardcoded API key in source'"
+        "src/services/payment.py:5 (kind=secrets): matched"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -198,15 +225,18 @@
       "category": "security",
       "mode": "security",
       "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
       "stale": false,
       "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/db/users.py:5 (injection): User-controlled username is interpolated directly into SQL query string -- matched by 'SQL injection via string interpolation in get_user'"
+        "src/db/users.py:5 (kind=injection): matched"
       ],
       "false_positives": [],
       "false_negatives": [],

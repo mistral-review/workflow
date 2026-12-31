@@ -7,7 +7,7 @@
     "type": "synthetic",
     "recorded_at": "2026-12-31T00:00:00Z",
     "prompt_hashes": {
-      "review.md": "48d894c33cbf7173"
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
     },
     "model": "",
     "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
@@ -27,17 +27,8 @@
       {
         "path": "src/services/order.py",
         "line": 7,
-        "kind": "null-dereference",
-        "match": {
-          "keywords": [
-            "null",
-            "none",
-            "attribute",
-            "dereference",
-            "order"
-          ],
-          "min_keyword_matches": 2
-        },
+        "controlled_kind": "null-dereference",
+        "cwe": null,
         "description": "Null check on order removed before accessing order.items"
       }
     ],
@@ -45,7 +36,7 @@
   },
   "recorded_output": {
     "verdict": "patch_incorrect",
-    "summary": "The patch removes the null check on the order object before accessing order.items. When find_order returns None, this raises an AttributeError.",
+    "summary": "The patch removes the null check on the order object before accessing order.items.",
     "findings": [
       {
         "title": "Null dereference on order.items after removing null check",
@@ -53,7 +44,14 @@
         "path": "src/services/order.py",
         "line": 7,
         "explanation": "The previous code checked whether order was None and returned 0. The patch removes that guard and immediately accesses order.items. When find_order returns None for a missing order_id, this raises AttributeError. The fix is to restore the null check.",
-        "suggestion": "if order is None:\n    return 0"
+        "suggestion": "if order is None:\n    return 0",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "null-dereference",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
       }
     ],
     "coverage_limits": []

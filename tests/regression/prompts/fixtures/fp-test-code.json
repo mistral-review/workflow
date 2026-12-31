@@ -7,7 +7,7 @@
     "type": "synthetic",
     "recorded_at": "2026-12-31T00:00:00Z",
     "prompt_hashes": {
-      "review.md": "48d894c33cbf7173"
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
     },
     "model": "",
     "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
@@ -34,7 +34,7 @@
   },
   "recorded_output": {
     "verdict": "patch_correct",
-    "summary": "The patch adds unit tests for the authenticate function covering valid tokens, invalid tokens, and edge cases. Standard test code with no issues.",
+    "summary": "The patch adds unit tests for the authenticate function. Standard test code with no issues.",
     "findings": [],
     "coverage_limits": []
   }

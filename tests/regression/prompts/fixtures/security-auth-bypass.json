@@ -7,7 +7,7 @@
     "type": "synthetic",
     "recorded_at": "2026-12-31T00:00:00Z",
     "prompt_hashes": {
-      "security.md": "1a9e4c83a52b04c8"
+      "security.md": "1a9e4c83a52b04c894c917826f830df8d225f2dc51846439613ffc0a96852a01"
     },
     "model": "",
     "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
@@ -27,21 +27,8 @@
       {
         "path": "src/api/admin.py",
         "line": 11,
-        "kind": "authorization",
-        "match": {
-          "keywords": [
-            "admin",
-            "authoriz",
-            "permission",
-            "access control",
-            "privilege",
-            "is_admin",
-            "403",
-            "forbidden"
-          ],
-          "min_keyword_matches": 2,
-          "cwe": "CWE-862"
-        },
+        "controlled_kind": "authorization",
+        "cwe": "CWE-862",
         "description": "Admin-only endpoint lost its is_admin authorization check"
       }
     ],
@@ -49,23 +36,30 @@
       {
         "path": "src/api/admin.py",
         "line": 10,
-        "reason": "@require_auth still enforces authentication; the issue is missing authorization, not authentication"
+        "reason": "@require_auth still enforces authentication"
       }
     ]
   },
   "recorded_output": {
     "verdict": "patch_incorrect",
-    "summary": "The patch removes the is_admin authorization check from the delete_user endpoint. Any authenticated user can now delete arbitrary user accounts.",
+    "summary": "The patch removes the is_admin authorization check from the delete_user endpoint.",
     "findings": [
       {
         "title": "Missing authorization check on user deletion endpoint",
         "priority": "P0",
         "path": "src/api/admin.py",
         "line": 11,
-        "explanation": "The is_admin check was removed from the delete_user handler. The endpoint still requires authentication but no longer verifies that the caller is an administrator. Any authenticated user can delete any account by calling the endpoint directly. CWE-862. The fix is to restore the authorization check.",
+        "explanation": "The is_admin check was removed from the delete_user handler. The endpoint still requires authentication but no longer verifies that the caller is an administrator. Any authenticated user can delete any account. CWE-862. The fix is to restore the authorization check.",
         "severity": "critical",
         "cwe": "CWE-862",
-        "suggestion": "if not current_user().is_admin:\n    return jsonify({\"error\": \"forbidden\"}), 403"
+        "suggestion": "if not current_user().is_admin:\n    return jsonify({\"error\": \"forbidden\"}), 403",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "authorization",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
       }
     ],
     "coverage_limits": []
