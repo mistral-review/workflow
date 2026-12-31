@@ -77,7 +77,7 @@ Then:
 | `apps/worker/` | Python worker: workflow, activities, GitHub client, filters |
 | `packages/py/env/` | Typed settings (pydantic-settings + workspace secrets) |
 | `packages/py/utils/` | Shared Mistral SDK clients, logging, telemetry |
-| `prompts/` | Review and security prompt templates |
+| `prompts/` | Versioned review/security defaults, manifest, and deployment-local override contract |
 | `deploy/docker/` | Worker Dockerfile |
 | `tools/` | Build, install, release packaging and workflow test runner |
 | `tools/release.py` | Release archive builder (Python stdlib, whitelist-based) |
@@ -89,9 +89,22 @@ Then:
 
 - [Release contract](docs/release-contract.md) — archive format, checksums,
   environment variable reference
+- [Custom prompts](docs/custom-prompts.md) — independent general/security
+  overlays, validation, runtime contract, harness wiring, and the later CLI flow
 - [Setup journey](docs/setup-journey.md) — step-by-step deployment guide
 - [Setup limitations](docs/setup-limitations.md) — what is tested, what is
   not, known friction points
+
+## Custom review prompts
+
+The worker supports independent deployment-administrator overlays at
+`prompts/custom/review.md` and `prompts/custom/security.md`, with explicit
+non-default `*_PROMPT_PATH` settings taking precedence. Built-in defaults stay
+unchanged and render byte-identically; invalid overlays fail closed, and custom
+rendering appends a fixed runtime contract. Release archives contain the
+defaults and `prompts/manifest.json` but refuse `prompts/custom/` content.
+See [the customization guide](docs/custom-prompts.md) for validation, security,
+quality/token tradeoffs, and which CLI commands remain pending in cli #12.
 
 ## Development
 

@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "valid-general-crlf",
+      "mode": "general",
+      "content": "# Custom general\r\nMode {{REVIEW_MODE}}; bot {{BOT_NAME}}.\r\nKeep {{ .Values.image }} literal.\r\n",
+      "valid": true,
+      "sha256": "f8e3887ff843a90591136ef1fa32a0cd431b3a8f00f57f218e7b74bf8fafeeaa"
+    },
+    {
+      "name": "valid-security-lf",
+      "mode": "security",
+      "content": "# Custom security\nMode {{REVIEW_MODE}}; bot {{BOT_NAME}}.\n",
+      "valid": true,
+      "sha256": "7f0e1a49ace0aa84b8ed6693d3577604fa05e531e4f5c480b30fee6409a38039"
+    },
+    {
+      "name": "valid-general-tabs",
+      "mode": "general",
+      "content": "# Custom\nGo:\n\tfmt.Println(\"ok\")\nMake:\n\t@echo ok\n",
+      "valid": true,
+      "sha256": "902063e5510ae9f6d0061c98aab8d3c5307fd19b0c001040ed07f88ff0beafeb"
+    },
+    {
+      "name": "empty",
+      "mode": "general",
+      "content": " \n",
+      "valid": false,
+      "error": "empty"
+    },
+    {
+      "name": "lowercase-placeholder",
+      "mode": "general",
+      "content": "{{review_mode}}\n",
+      "valid": false,
+      "error": "line 1"
+    },
+    {
+      "name": "spaced-placeholder",
+      "mode": "general",
+      "content": "first line\n{{ BOT_NAME }}\n",
+      "valid": false,
+      "error": "line 2"
+    },
+    {
+      "name": "control-character",
+      "mode": "general",
+      "content": "first line\n\u0000\n",
+      "valid": false,
+      "error": "line 2"
+    },
+    {
+      "name": "credential-pattern",
+      "mode": "general",
+      "content": "-----BEGIN TEST PRIVATE KEY-----\nnot-a-key\n",
+      "valid": false,
+      "error": "credential"
+    }
+  ]
+}

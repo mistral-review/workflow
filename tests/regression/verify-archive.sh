@@ -47,6 +47,10 @@ JSON
   echo "# Example" > "$src/README.md"
   echo "# worker placeholder" > "$src/apps/worker/src/worker/workflow.py"
   echo "# Review" > "$src/prompts/review.md"
+  echo "# Security" > "$src/prompts/security.md"
+  cat > "$src/prompts/manifest.json" <<'JSON'
+{"schemaVersion":1,"maxChars":100000,"modes":{"general":{"default":"prompts/review.md","override":"prompts/custom/review.md","placeholders":["REVIEW_MODE","BOT_NAME"]},"security":{"default":"prompts/security.md","override":"prompts/custom/security.md","placeholders":["REVIEW_MODE","BOT_NAME"]}}}
+JSON
   if [ -n "$license" ]; then
     printf '%s\n' "$license" > "$src/LICENSE"
   fi

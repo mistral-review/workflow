@@ -138,7 +138,8 @@ The workflow has two jobs.
   Apache-2.0 `LICENSE` at its root — no publication without it;
 - creates the release with `gh release create --verify-tag`, attaching
   exactly `mistral-review-workflow_<version>.tar.gz` and `checksums.txt`,
-  which is what the CLI downloads.
+  which is what the CLI downloads. The notes carry exactly one
+  `minimum-cli-version: 0.3.0` compatibility marker for the later CLI flow.
 
 ## Archive layout
 
@@ -174,6 +175,7 @@ packages/
 prompts/
   review.md
   security.md
+  manifest.json               # versioned defaults/override contract
 deploy/
   docker/
     Dockerfile.worker
@@ -191,6 +193,7 @@ tools/
   run-worker-tests.sh         # shared worker test entrypoint (CI + release)
 docs/
   release-contract.md
+  custom-prompts.md
   setup-journey.md
   setup-limitations.md
 ```
@@ -227,6 +230,13 @@ docs/
    and the publish job re-checks the downloaded archive before creating the
    release — an archive without an Apache-2.0 `LICENSE` at its root is never
    published.
+8. **Prompt defaults are versioned; overlays are deployment-local.** Create
+   requires `prompts/review.md`, `prompts/security.md`, and a valid
+   `prompts/manifest.json`, and validates them with the shared prompt contract.
+   Create and verify refuse every `prompts/custom/` entry: those files are
+   administrator overlays, never release content. Entries are sorted and tar
+   metadata plus gzip mtime are fixed, so identical inputs produce
+   byte-identical archives. See [custom prompts](custom-prompts.md).
 
 ## Packaging script
 
@@ -249,8 +259,9 @@ python3 tools/release.py create --version 0.1.0 --out dist/
 
 The script refuses to proceed if `mistral.json` is missing, carries a
 `deployment` key (in any form), has `kind` other than `"app"`, if any
-whitelisted path is a symlink, or if any whitelisted file contains
-credential material or secret patterns.
+whitelisted path is a symlink, if any whitelisted file contains credential
+material or secret patterns, if a required default/prompt manifest is missing
+or invalid, or if the source contains `prompts/custom/`.
 
 ### `python3 tools/release.py verify`
 
@@ -262,9 +273,10 @@ python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar
 ```
 
 Checks: `mistral.json` at root with `kind: "app"` and no `deployment` key,
-no denied files, no path traversal entries, no duplicate entries, no
-non-regular entries (symlinks, devices, …), and — when `checksums.txt` sits
-next to the archive — that the recorded SHA256 matches.
+the required valid prompt defaults/manifest, no `prompts/custom/` entries, no
+denied files, no path traversal entries, no duplicate entries, no non-regular
+entries (symlinks, devices, …), and — when `checksums.txt` sits next to the
+archive — that the recorded SHA256 matches.
 
 ### Shared verification scripts
 
@@ -326,8 +338,8 @@ These names are **preserved** from the runtime and must not be renamed:
 | `REVIEW_MODE` | `general` | `general` or `security` |
 | `POST_INLINE_COMMENTS` | `true` | Post inline PR comments |
 | `POST_SUMMARY` | `true` | Post summary comment |
-| `REVIEW_PROMPT_PATH` | `prompts/review.md` | General review prompt |
-| `SECURITY_PROMPT_PATH` | `prompts/security.md` | Security review prompt |
+| `REVIEW_PROMPT_PATH` | `prompts/review.md` | General prompt; explicit non-default path precedes `prompts/custom/review.md`, then the built-in |
+| `SECURITY_PROMPT_PATH` | `prompts/security.md` | Security prompt; explicit non-default path precedes `prompts/custom/security.md`, then the built-in |
 | `MAX_CHANGED_FILES` | `300` | Max files collected from the diff |
 | `MAX_CONTEXT_FILES` | `100` | Max files whose content is fetched |
 | `MAX_FILE_CHARS` | `200000` | Max chars per file content |
