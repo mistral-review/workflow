@@ -571,8 +571,8 @@ def _parse_recorded_finding(raw: dict[str, Any]) -> RecordedFinding:
 
 def _parse_model_output(raw: dict[str, Any]) -> ModelOutput:
     return ModelOutput(
-        verdict=raw["verdict"],
-        summary=raw["summary"],
+        verdict=raw.get("verdict", "inconclusive"),
+        summary=raw.get("summary", ""),
         findings=[_parse_recorded_finding(f) for f in raw.get("findings", [])],
         coverage_limits=raw.get("coverage_limits", []),
     )
@@ -903,16 +903,39 @@ def load_capture(path: Path) -> tuple[ModelOutput, CaptureProvenance, dict[str, 
         return output, prov, raw
 
     # Version 2 format
-    output = _parse_model_output(raw["response"])
-    prov_raw = raw["provenance"]
+    # Use .get() with defaults for all provenance fields so entirely absent
+    # fields flow through the existing fail-closed replay checks (exit 2 with
+    # recapture guidance) instead of raising KeyError/AttributeError.
+    # Invalid types are treated as missing (empty), same fail-closed path.
+    output = _parse_model_output(raw.get("response", {}))
+    prov_raw = raw.get("provenance", {})
+    if not isinstance(prov_raw, dict):
+        prov_raw = {}
+
+    raw_prompt_sha256 = prov_raw.get("prompt_sha256", {})
+    if not isinstance(raw_prompt_sha256, dict):
+        raw_prompt_sha256 = {}
+
+    raw_input_sha256 = prov_raw.get("input_sha256", "")
+    if not isinstance(raw_input_sha256, str):
+        raw_input_sha256 = ""
+
+    raw_type = prov_raw.get("type", "synthetic")
+    if raw_type not in ("synthetic", "simulated", "measured"):
+        raw_type = "synthetic"
+
+    raw_adj_status = prov_raw.get("adjudication_status", "pending")
+    if raw_adj_status not in ("pending", "adjudicated"):
+        raw_adj_status = "pending"
+
     prov = CaptureProvenance(
-        type=prov_raw["type"],
-        captured_at=raw["captured_at"],
-        requested_model=prov_raw["requested_model"],
+        type=raw_type,
+        captured_at=raw.get("captured_at", ""),
+        requested_model=prov_raw.get("requested_model", ""),
         returned_model=prov_raw.get("returned_model"),
-        prompt_sha256=prov_raw["prompt_sha256"],
-        input_sha256=prov_raw["input_sha256"],
-        adjudication_status=prov_raw["adjudication_status"],
+        prompt_sha256=raw_prompt_sha256,
+        input_sha256=raw_input_sha256,
+        adjudication_status=raw_adj_status,
     )
 
     # Apply adjudication to findings

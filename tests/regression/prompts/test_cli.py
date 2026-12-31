@@ -465,6 +465,109 @@ def test_replay_staleness_fail_closed() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Absent-field error handling: deleted properties must exit 2, not traceback
+# ---------------------------------------------------------------------------
+
+
+def test_absent_field_error_handling() -> None:
+    """Absent prompt_sha256/input_sha256 fields: exit 2, no traceback, no PASS."""
+    print("\n=== Absent-field error handling ===")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        capture_dir = Path(tmpdir) / "captures"
+        fixture_id = "fp-generated-code"
+
+        capture_path = _create_adjudicated_capture(capture_dir, fixture_id)
+        original_capture = capture_path.read_bytes()
+
+        # Helper to run all 4 modes and assert exit 2 + no traceback + no PASS
+        def assert_all_modes_fail_closed(label: str) -> None:
+            # Text mode
+            result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id])
+            check(f"{label}: text exit 2", result.returncode == 2, f"got {result.returncode}")
+            check(f"{label}: text no traceback", "Traceback" not in result.stderr)
+            check(f"{label}: text no PASS", "RESULT: PASS" not in result.stdout)
+            check(
+                f"{label}: text has guidance", "recapture" in result.stderr.lower() or "hash" in result.stderr.lower()
+            )
+
+            # JSON mode
+            result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+            check(f"{label}: json exit 2", result.returncode == 2, f"got {result.returncode}")
+            check(f"{label}: json no traceback", "Traceback" not in result.stderr)
+
+            # --write-baseline new file
+            new_baseline = Path(tmpdir) / f"new-{label}.json"
+            result = run_harness(
+                [
+                    "--replay-dir",
+                    str(capture_dir),
+                    "--fixture",
+                    fixture_id,
+                    "--write-baseline",
+                    str(new_baseline),
+                ]
+            )
+            check(f"{label}: write-baseline new exit 2", result.returncode == 2, f"got {result.returncode}")
+            check(f"{label}: write-baseline new no file", not new_baseline.exists())
+            check(f"{label}: write-baseline new no traceback", "Traceback" not in result.stderr)
+
+            # --compare with existing baseline
+            result = run_harness(
+                [
+                    "--replay-dir",
+                    str(capture_dir),
+                    "--fixture",
+                    fixture_id,
+                    "--compare",
+                    str(BASELINE),
+                ]
+            )
+            check(f"{label}: compare existing exit 2", result.returncode == 2, f"got {result.returncode}")
+            check(f"{label}: compare no traceback", "Traceback" not in result.stderr)
+
+        # --- Test 1: prompt_sha256 property DELETED entirely ---
+        capture_data = json.loads(original_capture)
+        del capture_data["provenance"]["prompt_sha256"]
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        assert_all_modes_fail_closed("prompt_sha256-absent")
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 2: input_sha256 property DELETED entirely ---
+        capture_data = json.loads(original_capture)
+        del capture_data["provenance"]["input_sha256"]
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        assert_all_modes_fail_closed("input_sha256-absent")
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 3: Both properties DELETED entirely ---
+        capture_data = json.loads(original_capture)
+        del capture_data["provenance"]["prompt_sha256"]
+        del capture_data["provenance"]["input_sha256"]
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        assert_all_modes_fail_closed("both-absent")
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 4: Invalid type (prompt_sha256 as string) ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["prompt_sha256"] = "not-a-dict"
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        assert_all_modes_fail_closed("prompt_sha256-wrong-type")
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 5: Invalid type (input_sha256 as int) ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["input_sha256"] = 12345
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        assert_all_modes_fail_closed("input_sha256-wrong-type")
+        capture_path.write_bytes(original_capture)
+
+        # --- Control: valid capture still works ---
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("valid capture control exit 0", result.returncode == 0, f"got {result.returncode}: {result.stderr}")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -474,6 +577,7 @@ def main() -> int:
     test_blocker2_hash_enforcement()
     test_blocker3_adjudication_scope()
     test_replay_staleness_fail_closed()
+    test_absent_field_error_handling()
 
     print(f"\n{'=' * 60}")
     print(f"  Results: {PASS} passed, {FAIL} failed")
