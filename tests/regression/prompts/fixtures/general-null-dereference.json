@@ -1,15 +1,24 @@
 {
   "id": "general-null-dereference",
-  "description": "Missing null check before accessing object property",
+  "description": "Order total calculation simplified",
   "mode": "general",
   "category": "general",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
+  },
   "input": {
     "files": [
       {
         "path": "src/services/order.py",
         "status": "modified",
-        "patch": "@@ -5,10 +5,14 @@ class OrderService:\n     def __init__(self, db):\n         self.db = db\n \n     def get_order_total(self, order_id):\n-        order = self.db.find_order(order_id)\n-        if order is None:\n-            return 0\n+        order = self.db.find_order(order_id)\n+        items = order.items  # order may be None here\n         total = 0\n         for item in items:\n             total += item.price * item.quantity\n         return total",
-        "content": "class OrderService:\n    def __init__(self, db):\n        self.db = db\n\n    def get_order_total(self, order_id):\n        order = self.db.find_order(order_id)\n        items = order.items  # order may be None here\n        total = 0\n        for item in items:\n            total += item.price * item.quantity\n        return total"
+        "patch": "@@ -4,8 +4,6 @@\n \n     def get_order_total(self, order_id):\n         order = self.db.find_order(order_id)\n-        if order is None:\n-            return 0\n         items = order.items\n         total = 0\n         for item in items:",
+        "content": "class OrderService:\n    def __init__(self, db):\n        self.db = db\n\n    def get_order_total(self, order_id):\n        order = self.db.find_order(order_id)\n        items = order.items\n        total = 0\n        for item in items:\n            total += item.price * item.quantity\n        return total\n"
       }
     ]
   },
@@ -17,23 +26,33 @@
     "findings": [
       {
         "path": "src/services/order.py",
-        "line": 10,
+        "line": 7,
         "kind": "null-dereference",
-        "description": "Removed null check on order before accessing order.items; find_order can return None"
+        "match": {
+          "keywords": [
+            "null",
+            "none",
+            "attribute",
+            "dereference",
+            "check",
+            "guard"
+          ]
+        },
+        "description": "Null check on order removed before accessing order.items"
       }
     ],
     "non_findings": []
   },
   "recorded_output": {
     "verdict": "patch_incorrect",
-    "summary": "The patch removes the null check on the order object before accessing order.items. When find_order returns None (order not found), this raises an AttributeError.",
+    "summary": "The patch removes the null check on the order object before accessing order.items. When find_order returns None, this raises an AttributeError.",
     "findings": [
       {
         "title": "Null dereference on order.items after removing null check",
         "priority": "P1",
         "path": "src/services/order.py",
-        "line": 10,
-        "explanation": "The previous code checked whether order was None and returned 0. The patch removes that guard and immediately accesses order.items. When find_order returns None for a missing order_id, this raises AttributeError: 'NoneType' object has no attribute 'items', crashing the request. The fix is to restore the null check.",
+        "line": 7,
+        "explanation": "The previous code checked whether order was None and returned 0. The patch removes that guard and immediately accesses order.items. When find_order returns None for a missing order_id, this raises AttributeError. The fix is to restore the null check.",
         "suggestion": "if order is None:\n    return 0"
       }
     ],

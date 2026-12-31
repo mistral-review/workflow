@@ -1,8 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
+  "generated_at": "2026-12-31T18:12:22.725454+00:00",
   "prompts": {
     "review.md": "48d894c33cbf7173",
     "security.md": "1a9e4c83a52b04c8"
+  },
+  "provenance_summary": {
+    "synthetic": 9,
+    "measured": 0,
+    "stale": 0,
+    "warning": "Metrics include synthetic (authored) recordings and do not represent measured model behavior."
   },
   "summary": {
     "fixtures": 9,
@@ -44,6 +51,9 @@
       "id": "fp-generated-code",
       "category": "false-positive",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -58,6 +68,9 @@
       "id": "fp-intentional-pattern",
       "category": "false-positive",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -72,6 +85,9 @@
       "id": "fp-test-code",
       "category": "false-positive",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 0,
       "fp": 0,
       "fn": 0,
@@ -86,13 +102,16 @@
       "id": "general-error-swallowing",
       "category": "general",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/jobs/sync.py:11 (error-handling): Bare except with pass silently swallows all exceptions including KeyboardInterrupt and SystemExit; errors are no longer logged"
+        "src/jobs/sync.py:12 (error-handling): Bare except with pass silently swallows all exceptions -- matched by 'Bare except silently swallows all errors'"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -102,13 +121,16 @@
       "id": "general-null-dereference",
       "category": "general",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/services/order.py:10 (null-dereference): Removed null check on order before accessing order.items; find_order can return None"
+        "src/services/order.py:7 (null-dereference): Null check on order removed before accessing order.items -- matched by 'Null dereference on order.items after removing null check'"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -118,13 +140,16 @@
       "id": "general-resource-leak",
       "category": "general",
       "mode": "general",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/utils/report.py:5 (resource-leak): File opened without context manager; if json.dump raises, f.close() is never called and the handle leaks"
+        "src/utils/report.py:5 (resource-leak): File opened without context manager; handle leaks if json.dump raises -- matched by 'File handle leak when json.dump raises'"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -134,13 +159,16 @@
       "id": "security-auth-bypass",
       "category": "security",
       "mode": "security",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/api/admin.py:10 (authorization): Admin-only endpoint lost its is_admin authorization check; any authenticated user can delete arbitrary users"
+        "src/api/admin.py:11 (authorization): Admin-only endpoint lost its is_admin authorization check -- matched by 'Missing authorization check on user deletion endpoint'"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -150,13 +178,16 @@
       "id": "security-hardcoded-secret",
       "category": "security",
       "mode": "security",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/services/payment.py:4 (secrets): Live Stripe API key hardcoded in source code instead of read from environment"
+        "src/services/payment.py:5 (secrets): API key hardcoded in source code instead of read from environment -- matched by 'Hardcoded API key in source'"
       ],
       "false_positives": [],
       "false_negatives": [],
@@ -166,13 +197,16 @@
       "id": "security-sql-injection",
       "category": "security",
       "mode": "security",
+      "provenance_type": "synthetic",
+      "stale": false,
+      "staleness_note": "",
       "tp": 1,
       "fp": 0,
       "fn": 0,
       "precision": 1.0,
       "recall": 1.0,
       "true_positives": [
-        "src/db/users.py:11 (injection): User-controlled username is interpolated directly into SQL query string, allowing SQL injection"
+        "src/db/users.py:5 (injection): User-controlled username is interpolated directly into SQL query string -- matched by 'SQL injection via string interpolation in get_user'"
       ],
       "false_positives": [],
       "false_negatives": [],

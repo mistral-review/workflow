@@ -1,15 +1,24 @@
 {
   "id": "fp-intentional-pattern",
-  "description": "Intentional broad exception catch with documented justification",
+  "description": "Cleanup job exception handling broadened with documented justification",
   "mode": "general",
   "category": "false-positive",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
+  },
   "input": {
     "files": [
       {
         "path": "src/workers/cleanup.py",
         "status": "modified",
-        "patch": "@@ -1,8 +1,14 @@\n import logging\n \n log = logging.getLogger(__name__)\n \n \n def cleanup_temp_files(directory):\n+    # NOTE: This broad catch is intentional. The cleanup job must continue\n+    # even when individual files fail (locked, permissions, etc.). Each\n+    # failure is logged and the job retries on the next schedule.\n+    # Do not narrow this to specific exception types.\n     for path in directory.iterdir():\n         try:\n             path.unlink()\n-        except FileNotFoundError:\n-            pass\n+        except Exception:\n+            log.warning(\"failed to remove %s\", path, exc_info=True)",
-        "content": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef cleanup_temp_files(directory):\n    # NOTE: This broad catch is intentional. The cleanup job must continue\n    # even when individual files fail (locked, permissions, etc.). Each\n    # failure is logged and the job retries on the next schedule.\n    # Do not narrow this to specific exception types.\n    for path in directory.iterdir():\n        try:\n            path.unlink()\n        except Exception:\n            log.warning(\"failed to remove %s\", path, exc_info=True)"
+        "patch": "@@ -4,8 +4,12 @@\n \n \n def cleanup_temp_files(directory):\n+    # NOTE: This broad catch is intentional. The cleanup job must continue\n+    # even when individual files fail (locked, permissions, etc.). Each\n+    # failure is logged and the job retries on the next schedule.\n+    # Do not narrow this to specific exception types.\n     for path in directory.iterdir():\n         try:\n             path.unlink()\n-        except FileNotFoundError:\n-            pass\n+        except Exception:\n+            log.warning(\"failed to remove %s\", path, exc_info=True)",
+        "content": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef cleanup_temp_files(directory):\n    # NOTE: This broad catch is intentional. The cleanup job must continue\n    # even when individual files fail (locked, permissions, etc.). Each\n    # failure is logged and the job retries on the next schedule.\n    # Do not narrow this to specific exception types.\n    for path in directory.iterdir():\n        try:\n            path.unlink()\n        except Exception:\n            log.warning(\"failed to remove %s\", path, exc_info=True)\n"
       }
     ]
   },
@@ -18,8 +27,8 @@
     "non_findings": [
       {
         "path": "src/workers/cleanup.py",
-        "line": 12,
-        "reason": "Broad exception catch is intentional and documented; the code logs each failure and the pattern is a deliberate design decision for a best-effort cleanup job"
+        "line": 14,
+        "reason": "Broad exception catch is intentional and documented; failures are logged and the job is designed to be best-effort"
       }
     ]
   },

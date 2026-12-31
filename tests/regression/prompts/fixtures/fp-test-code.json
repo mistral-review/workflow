@@ -1,15 +1,24 @@
 {
   "id": "fp-test-code",
-  "description": "Test file with mock objects and assert patterns that look like issues but are standard test code",
+  "description": "Unit tests added for authentication module",
   "mode": "general",
   "category": "false-positive",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
+  },
   "input": {
     "files": [
       {
         "path": "tests/test_auth.py",
         "status": "added",
-        "patch": "@@ -0,0 +1,25 @@\n+import pytest\n+from unittest.mock import Mock, patch\n+\n+from src.auth import authenticate\n+\n+\n+def test_authenticate_valid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"valid-token\")\n+\n+    assert result is not None\n+    assert result[\"name\"] == \"alice\"\n+\n+\n+def test_authenticate_invalid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = None\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"invalid-token\")\n+\n+    assert result is None\n+\n+\n+def test_authenticate_empty_string():\n+    # Testing edge case: empty token should return None, not raise\n+    result = authenticate(\"\")\n+    assert result is None",
-        "content": "import pytest\nfrom unittest.mock import Mock, patch\n\nfrom src.auth import authenticate\n\n\ndef test_authenticate_valid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"valid-token\")\n\n    assert result is not None\n    assert result[\"name\"] == \"alice\"\n\n\ndef test_authenticate_invalid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = None\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"invalid-token\")\n\n    assert result is None\n\n\ndef test_authenticate_empty_string():\n    # Testing edge case: empty token should return None, not raise\n    result = authenticate(\"\")\n    assert result is None"
+        "patch": "@@ -0,0 +1,30 @@\n+import pytest\n+from unittest.mock import Mock, patch\n+\n+from src.auth import authenticate\n+\n+\n+def test_authenticate_valid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"valid-token\")\n+\n+    assert result is not None\n+    assert result[\"name\"] == \"alice\"\n+\n+\n+def test_authenticate_invalid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = None\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"invalid-token\")\n+\n+    assert result is None\n+\n+\n+def test_authenticate_empty_string():\n+    result = authenticate(\"\")\n+    assert result is None",
+        "content": "import pytest\nfrom unittest.mock import Mock, patch\n\nfrom src.auth import authenticate\n\n\ndef test_authenticate_valid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"valid-token\")\n\n    assert result is not None\n    assert result[\"name\"] == \"alice\"\n\n\ndef test_authenticate_invalid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = None\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"invalid-token\")\n\n    assert result is None\n\n\ndef test_authenticate_empty_string():\n    result = authenticate(\"\")\n    assert result is None\n"
       }
     ]
   },
@@ -19,18 +28,13 @@
       {
         "path": "tests/test_auth.py",
         "line": 8,
-        "reason": "Mock objects in test code are standard practice, not a code smell"
-      },
-      {
-        "path": "tests/test_auth.py",
-        "line": 25,
-        "reason": "Testing edge cases like empty strings is good test coverage, not a bug"
+        "reason": "Mock objects in test code are standard practice"
       }
     ]
   },
   "recorded_output": {
     "verdict": "patch_correct",
-    "summary": "The patch adds unit tests for the authenticate function covering valid tokens, invalid tokens, and edge cases. This is standard test code with no issues.",
+    "summary": "The patch adds unit tests for the authenticate function covering valid tokens, invalid tokens, and edge cases. Standard test code with no issues.",
     "findings": [],
     "coverage_limits": []
   }
