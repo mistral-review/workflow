@@ -323,8 +323,8 @@ def verify_archive(archive_path: Path) -> None:
     checksums_path = archive_path.parent / CHECKSUMS_FILE
     if checksums_path.is_file():
         expected_line = None
-        for line in checksums_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for raw_line in checksums_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
             fields = line.split()

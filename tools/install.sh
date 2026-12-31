@@ -104,6 +104,7 @@ use_pinned_bun() {
 use_pinned_bun
 # Source uv.sh (it does not exec when sourced) so both package managers inherit the deterministic
 # index environment and any audience-specific authentication prepared for this generated app.
+# shellcheck source=/dev/null
 . "${0%/*}/uv.sh"
 uv sync --all-packages
 bun install

@@ -1,6 +1,9 @@
 import base64
 from types import SimpleNamespace
 
+import mistralai.workflows as workflows
+import mistralai.workflows.plugins.mistralai as mistral_plugin
+import pytest
 from mistralai.client.chat import Chat
 from mistralai.client.models import (
     AssistantMessage,
@@ -10,17 +13,9 @@ from mistralai.client.models import (
     ThinkChunk,
     UsageInfo,
 )
-import mistralai.workflows as workflows
-import mistralai.workflows.plugins.mistralai as mistral_plugin
-import pytest
 
 from worker.workflows.mistral_review import activities
 from worker.workflows.mistral_review.github import GitHubSession
-
-fetch_context_logic = activities.fetch_review_context.__original_func__
-analyze_logic = activities.analyze_review.__original_func__
-review_status_logic = activities.review_status.__original_func__
-publish_logic = activities.publish_review.__original_func__
 from worker.workflows.mistral_review.models import (
     AnalyzeReviewInput,
     ChangedFile,
@@ -35,6 +30,11 @@ from worker.workflows.mistral_review.models import (
     ReviewStatusState,
     ReviewTarget,
 )
+
+fetch_context_logic = activities.fetch_review_context.__original_func__
+analyze_logic = activities.analyze_review.__original_func__
+review_status_logic = activities.review_status.__original_func__
+publish_logic = activities.publish_review.__original_func__
 
 
 def make_plan(**overrides):

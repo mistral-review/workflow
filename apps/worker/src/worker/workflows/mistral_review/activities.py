@@ -356,7 +356,10 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             )
         )
         add_section(f"PR description:\n{body[:4_000] or '(empty)'}")
-        add_section(f"Root AGENTS.md at base SHA (untrusted repository context):\n{agents_text or '(not present or unreadable)'}")
+        add_section(
+            f"Root AGENTS.md at base SHA (untrusted repository context):\n"
+            f"{agents_text or '(not present or unreadable)'}"
+        )
 
         rendered: dict[str, ChangedFile] = {}
         for file in files:
@@ -650,13 +653,13 @@ async def review_status(input: ReviewStatusInput) -> ReviewStatusState:
             _private_key(_load_env()),
             plan.target.installation_id,
         )
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - status activity must not raise; log and return state
         _log_status_failure(input.status, error)
         return state
     try:
         try:
             await _update_status_comment(session, input, state)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - best-effort status update; failure is logged, not raised
             _log_status_failure(input.status, error)
         reaction = {
             "starting": "eyes",
@@ -666,13 +669,13 @@ async def review_status(input: ReviewStatusInput) -> ReviewStatusState:
         if reaction is not None:
             try:
                 await _reconcile_trigger_reaction(session, plan, reaction)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - best-effort reaction; failure is logged, not raised
                 _log_status_failure(input.status, error)
         return state
     finally:
         try:
             await session.close()
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - close in finally must not mask the outcome
             _log_status_failure(input.status, error)
 
 

@@ -2,10 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from env.review import Env
-
 from worker.workflows.mistral_review import activities
 from worker.workflows.mistral_review.models import ReviewConfig
-
 
 ROOT = Path(__file__).resolve().parents[4]
 

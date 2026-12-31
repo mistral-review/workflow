@@ -2,10 +2,11 @@ import asyncio
 from datetime import timedelta
 
 import mistralai.workflows as workflows
+import pytest
+from mistralai.workflows.core.rate_limiting.rate_limit import get_rate_limit
 from mistralai.workflows.plugins.triggers import github
 from mistralai.workflows.testing import create_test_worker
-from mistralai.workflows.core.rate_limiting.rate_limit import get_rate_limit
-import pytest
+from temporalio.client import WorkflowFailureError
 from temporalio.worker import Worker
 
 from worker.workflows.mistral_review import activities as real_activities
@@ -110,7 +111,7 @@ async def fake_publish(input: PublishReviewInput) -> PublicationResult:
 
 
 async def test_workflow_orchestrates_review_and_publication(temporal_env):
-    global FETCH_ERROR
+    global FETCH_ERROR  # noqa: PLW0603 - test fixture: the fake activity reads this global to inject a failure
     STATUS_CALLS.clear()
     FETCH_ERROR = None
     rate_limit = get_rate_limit(real_activities.fetch_review_context)
@@ -158,7 +159,7 @@ async def test_workflow_orchestrates_review_and_publication(temporal_env):
 
 
 async def test_workflow_marks_failed_status_when_fetch_fails(temporal_env):
-    global FETCH_ERROR
+    global FETCH_ERROR  # noqa: PLW0603 - test fixture: the fake activity reads this global to inject a failure
     STATUS_CALLS.clear()
     FETCH_ERROR = RuntimeError("fetch failed")
     rate_limit = get_rate_limit(real_activities.fetch_review_context)
@@ -192,7 +193,7 @@ async def test_workflow_marks_failed_status_when_fetch_fails(temporal_env):
                     task_queue="test-task-queue",
                     execution_timeout=timedelta(seconds=10),
                 )
-                with pytest.raises(Exception):
+                with pytest.raises(WorkflowFailureError):
                     await asyncio.wait_for(handle.result(), timeout=15)
     finally:
         FETCH_ERROR = None

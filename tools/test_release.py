@@ -461,6 +461,7 @@ class TestCli(unittest.TestCase):
             cwd=cwd,
             capture_output=True,
             text=True,
+            check=False,
         )
 
     def test_cli_create_and_verify(self) -> None:

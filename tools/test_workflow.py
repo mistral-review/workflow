@@ -44,7 +44,8 @@ _sdk_imported = False
 
 
 def _ensure_sdk() -> None:
-    global _sdk_imported, workflows, get_mistral_client, RunAs, get_workflow_definition, BaseModel
+    # Lazy SDK import: symbols are bound as module globals on first use so tests can monkeypatch them.
+    global _sdk_imported, workflows, get_mistral_client, RunAs, get_workflow_definition, BaseModel  # noqa: PLW0603
     if _sdk_imported:
         return
     from pydantic import BaseModel as _BaseModel
@@ -274,7 +275,7 @@ async def _wait_for_pending_input(
                 label = pending[0].get("label", "")
                 print(f"  Interaction {index}: pending input found (task={task_id[:8]}..., label={label!r})")
                 return task_id
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - polling tolerates transient query errors until the timeout
             last_error = exc
         else:
             last_error = None
@@ -447,7 +448,7 @@ async def run_workflow(
             try:
                 await client.workflows.executions.terminate_workflow_execution_async(execution_id=execution_id)
                 print("Execution terminated.", file=sys.stderr)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - best-effort cleanup must not mask the original error
                 print(f"Failed to terminate: {e}", file=sys.stderr)
         raise
 

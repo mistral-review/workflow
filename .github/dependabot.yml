@@ -1,0 +1,43 @@
+version: 2
+updates:
+  # Python workspace: root pyproject.toml + uv.lock (one lock for the whole uv workspace).
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Minor and patch updates arrive as one grouped PR per ecosystem and week;
+    # majors stay individual so they get reviewed on their own.
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+  # JavaScript workspace: text bun.lock (lockfileVersion 2), which Dependabot supports.
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+  # GitHub Actions: workflows pinned by full commit SHA; Dependabot keeps the SHA pin.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"

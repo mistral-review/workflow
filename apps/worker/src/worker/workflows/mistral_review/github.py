@@ -107,7 +107,7 @@ class GitHubSession:
                 private_key,
                 algorithm="RS256",
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - any JWT encoding failure maps to the same non-retryable error
             raise workflows.WorkflowError(
                 "github_app_jwt_failed",
                 non_retryable=True,

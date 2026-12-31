@@ -1,6 +1,7 @@
 """On Mistral Apps each module's deployment is named after the app, `<app>-agent` or `<app>-worker`."""
 
 import pytest
+
 from env.app import deployed_app_name
 
 

@@ -8,6 +8,40 @@ dependencies = [
     "mistralai-capabilities-deployment-apps==0.1.102",
 ]
 
+[dependency-groups]
+# Ruff lints and formats the whole workspace (apps/, packages/, tools/), so it is declared
+# on the workspace root rather than on a single member. Pinned exactly: CI syncs with
+# --frozen and always runs the locked version, never "latest".
+dev = [
+    "ruff==0.17.8",
+]
+
+[tool.ruff]
+# One configuration for the whole workspace: Ruff skips member pyproject.toml files that
+# carry no [tool.ruff] table and keeps walking up to this root one.
+target-version = "py314"
+# Measured against the existing code: at 120 every line but one already complies and
+# `ruff format` produces its smallest diff (290 changed lines, vs 420 at 100 and 655 at
+# the 88 default), so the reformatting commit stays readable.
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "W",   # pycodestyle warnings
+    "I",   # isort: import order
+    "B",   # flake8-bugbear: likely bugs and design problems
+    "UP",  # pyupgrade: modern Python syntax
+    "BLE", # flake8-blind-except
+    "PLW", # pylint warnings
+]
+
+[tool.ruff.lint.isort]
+# The workspace packages, so import blocks keep the existing third-party /
+# first-party grouping instead of merging into one block.
+known-first-party = ["worker", "env", "utils"]
+
 [tool.uv]
 package = false
 # Dependency-confusion hardening. Do not use `unsafe-best-match`, which uv's docs flag as exposing
