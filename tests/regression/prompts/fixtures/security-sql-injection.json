@@ -10,7 +10,8 @@
       "security.md": "1a9e4c83a52b04c894c917826f830df8d225f2dc51846439613ffc0a96852a01"
     },
     "model": "",
-    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate."
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate.",
+    "input_sha256": "faf31e5afcc35f403212891fef17559f6dfe8d419cb49c98072c11460124025d"
   },
   "input": {
     "files": [

@@ -86,6 +86,20 @@ AdjudicationStatus = Literal["pending", "adjudicated"]
 
 CAPTURE_FORMAT_VERSION = 2
 
+# Known controlled kinds for adjudication validation (Blocker 3).
+# Unknown values are rejected with a clear error.
+KNOWN_CONTROLLED_KINDS: frozenset[str] = frozenset(
+    {
+        "injection",
+        "secrets",
+        "authorization",
+        "null-dereference",
+        "resource-leak",
+        "error-swallowing",
+        "other",
+    }
+)
+
 
 # ---------------------------------------------------------------------------
 # Worker code imports (shared validation chain)
@@ -303,9 +317,11 @@ class Fixture:
     expected_findings: list[ExpectedFinding]
     expected_non_findings: list[ExpectedNonFinding]
     recorded_output: ModelOutput
-    # Fixture-level provenance describes how the recorded_output was authored.
-    # This is NOT used for scoring -- capture provenance is used instead.
+    # Fixture-level provenance: stored prompt hashes and input hash from
+    # authoring time. Used for hash enforcement in recorded mode (Blocker 2).
     fixture_provenance_type: ProvenanceType = "synthetic"
+    fixture_prompt_sha256: dict[str, str] = field(default_factory=dict)
+    fixture_input_sha256: str = ""
 
     @property
     def prompt_path(self) -> Path:
@@ -344,12 +360,18 @@ class FixtureResult:
         return len(self.false_negatives)
 
     @property
-    def precision(self) -> float:
+    def precision(self) -> float | None:
+        """Precision, or None when pending (no metric presented as measured)."""
+        if self.is_pending:
+            return None
         total = self.tp_count + self.fp_count
         return self.tp_count / total if total > 0 else 1.0
 
     @property
-    def recall(self) -> float:
+    def recall(self) -> float | None:
+        """Recall, or None when pending (no metric presented as measured)."""
+        if self.is_pending:
+            return None
         total = self.tp_count + self.fn_count
         return self.tp_count / total if total > 0 else 1.0
 
@@ -558,6 +580,7 @@ def _parse_model_output(raw: dict[str, Any]) -> ModelOutput:
 
 def load_fixture(path: Path) -> Fixture:
     raw = json.loads(path.read_text(encoding="utf-8"))
+    prov_raw = raw.get("provenance", {})
     fixture = Fixture(
         id=raw["id"],
         description=raw["description"],
@@ -567,7 +590,9 @@ def load_fixture(path: Path) -> Fixture:
         expected_findings=[_parse_expected_finding(f) for f in raw["expected"]["findings"]],
         expected_non_findings=[_parse_expected_non_finding(f) for f in raw["expected"]["non_findings"]],
         recorded_output=_parse_model_output(raw["recorded_output"]),
-        fixture_provenance_type=raw.get("provenance", {}).get("type", "synthetic"),
+        fixture_provenance_type=prov_raw.get("type", "synthetic"),
+        fixture_prompt_sha256=prov_raw.get("prompt_hashes", {}),
+        fixture_input_sha256=prov_raw.get("input_sha256", ""),
     )
     if fixture.mode not in ("general", "security"):
         raise ValueError(f"{path.name}: invalid mode {fixture.mode!r}")
@@ -657,29 +682,53 @@ def evaluate_fixture(
 ) -> FixtureResult:
     """Evaluate a model output against a fixture's expectations.
 
-    Uses structural matching with one-to-one assignment. When provenance is
-    provided, hash divergence (prompt or input) is detected and reported.
-    Pending adjudication produces no relevance metric presented as measured.
-    """
-    prov = provenance or CaptureProvenance(
-        type=fixture.fixture_provenance_type,
-        captured_at="",
-        requested_model="",
-        returned_model=None,
-        prompt_sha256={},
-        input_sha256="",
-        adjudication_status="adjudicated",
-    )
+    Uses structural matching with one-to-one assignment. Hash divergence
+    (prompt or input) is detected and reported. Pending adjudication
+    produces no relevance metric.
 
-    # Hash divergence checks (Contract 5)
+    Blocker 2: In recorded mode (provenance=None), the fixture's stored
+    provenance hashes are used for verification. Missing hashes fail closed
+    (prompt_hash_match=False, input_hash_match=False), never default to True.
+    A mode switch changes prompt_path, so the recorded hash key won't match
+    the current mode's prompt file -- this is detected as divergence.
+    """
+    if provenance is not None:
+        prov = provenance
+    else:
+        # Recorded mode: build provenance from the fixture's stored hashes.
+        # Blocker 2: fail closed on missing hashes.
+        prov = CaptureProvenance(
+            type=fixture.fixture_provenance_type,
+            captured_at="",
+            requested_model="",
+            returned_model=None,
+            prompt_sha256=fixture.fixture_prompt_sha256,
+            input_sha256=fixture.fixture_input_sha256,
+            adjudication_status="adjudicated",
+        )
+
+    # Hash divergence checks (Blocker 2: fail closed on missing hashes)
     prompt_hash_match = True
     staleness_note = ""
+    current_prompt_name = fixture.prompt_path.name
+
     if prov.prompt_sha256:
-        current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
-        recorded_hash = prov.prompt_sha256.get(fixture.prompt_path.name, "")
-        if recorded_hash and current_prompt_hash != recorded_hash:
+        recorded_hash = prov.prompt_sha256.get(current_prompt_name)
+        if recorded_hash is None:
+            # Missing key for current mode's prompt -- fail closed.
+            # This catches mode switches (general→security) where the new
+            # prompt file has no recorded hash.
             prompt_hash_match = False
-            staleness_note = f"prompt {fixture.prompt_path.name} SHA-256 diverged"
+            staleness_note = f"no recorded hash for prompt {current_prompt_name} (mode switch or missing key)"
+        else:
+            current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
+            if current_prompt_hash != recorded_hash:
+                prompt_hash_match = False
+                staleness_note = f"prompt {current_prompt_name} SHA-256 diverged"
+    else:
+        # No prompt hashes recorded at all -- fail closed.
+        prompt_hash_match = False
+        staleness_note = "no prompt hashes recorded in provenance"
 
     input_hash_match = True
     if prov.input_sha256:
@@ -687,6 +736,10 @@ def evaluate_fixture(
         if current_input_hash != prov.input_sha256:
             input_hash_match = False
             staleness_note = (staleness_note + "; " if staleness_note else "") + "fixture input SHA-256 diverged"
+    else:
+        # No input hash recorded -- fail closed.
+        input_hash_match = False
+        staleness_note = (staleness_note + "; " if staleness_note else "") + "no input hash recorded in provenance"
 
     is_pending = prov.adjudication_status == "pending"
 
@@ -724,10 +777,14 @@ def evaluate_fixture(
         else:
             false_positives.append(label)
 
-    # Pending captures: suppress relevance metrics (Contract 3)
+    # Pending captures: suppress ALL metrics including FP (Blocker 1).
+    # Pending findings contribute no FP, no TP, no FN -- they are simply
+    # not scored until adjudicated.
     if is_pending:
         true_positives = []
         false_negatives = []
+        false_positives = []
+        non_finding_violations = []
 
     return FixtureResult(
         fixture_id=fixture.id,
@@ -997,9 +1054,11 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
         if result.is_pending:
             print("         (pending adjudication -- no relevance metric)")
         else:
+            p_str = f"{result.precision:.2f}" if result.precision is not None else "N/A"
+            r_str = f"{result.recall:.2f}" if result.recall is not None else "N/A"
             print(
                 f"         TP={result.tp_count}  FP={result.fp_count}  FN={result.fn_count}  "
-                f"precision={result.precision:.2f}  recall={result.recall:.2f}"
+                f"precision={p_str}  recall={r_str}"
             )
         if result.stale and result.staleness_note:
             print(f"         ! stale: {result.staleness_note}")
@@ -1019,13 +1078,21 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
     total_fp = sum(r.fp_count for r in scored)
     total_fn = sum(r.fn_count for r in scored)
 
-    global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
-    global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
-    global_f1 = (
-        2 * global_precision * global_recall / (global_precision + global_recall)
-        if (global_precision + global_recall) > 0
-        else 0.0
-    )
+    # Blocker 1: when zero fixtures are scored, metrics are None (unavailable),
+    # never perfect defaults. This prevents pending-only runs from showing
+    # precision=1.0/recall=1.0/f1=1.0.
+    if len(scored) == 0:
+        global_precision: float | None = None
+        global_recall: float | None = None
+        global_f1: float | None = None
+    else:
+        global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
+        global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
+        global_f1 = (
+            2 * global_precision * global_recall / (global_precision + global_recall)
+            if (global_precision + global_recall) > 0
+            else 0.0
+        )
 
     categories: dict[str, list[FixtureResult]] = {}
     for r in scored:
@@ -1034,13 +1101,18 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
     print(f"  {'-' * 68}")
     print(f"  GLOBAL METRICS ({len(scored)} scored, {len(results) - len(scored)} pending)")
     print(f"  {'-' * 68}")
-    print(f"    True positives:  {total_tp}")
-    print(f"    False positives: {total_fp}")
-    print(f"    False negatives: {total_fn}")
-    print()
-    print(f"    Precision:  {global_precision:.3f}  {_bar(global_precision)}")
-    print(f"    Recall:     {global_recall:.3f}  {_bar(global_recall)}")
-    print(f"    F1:         {global_f1:.3f}  {_bar(global_f1)}")
+
+    if len(scored) == 0:
+        print("    No scored fixtures -- all captures are pending adjudication.")
+        print("    Precision/Recall/F1: N/A (unavailable for pending captures)")
+    else:
+        print(f"    True positives:  {total_tp}")
+        print(f"    False positives: {total_fp}")
+        print(f"    False negatives: {total_fn}")
+        print()
+        print(f"    Precision:  {global_precision:.3f}  {_bar(global_precision)}")
+        print(f"    Recall:     {global_recall:.3f}  {_bar(global_recall)}")
+        print(f"    F1:         {global_f1:.3f}  {_bar(global_f1)}")
     print()
 
     if categories:
@@ -1060,12 +1132,17 @@ def print_report(results: list[FixtureResult], *, title: str = "Prompt Regressio
             )
         print()
 
-    all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in scored)
-    if all_pass:
-        print(f"  RESULT: PASS -- all {len(scored)} scored fixtures match expectations.")
+    # Blocker 1: zero scored fixtures cannot print PASS
+    if len(scored) == 0:
+        print("  RESULT: NO SCORED FIXTURES -- all captures pending adjudication.")
+        print("          Run --adjudicate to assign controlled kinds before scoring.")
     else:
-        failed = [r.fixture_id for r in scored if r.fp_count > 0 or r.fn_count > 0]
-        print(f"  RESULT: FAIL -- {len(failed)} fixture(s) with mismatches: {', '.join(failed)}")
+        all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in scored)
+        if all_pass:
+            print(f"  RESULT: PASS -- all {len(scored)} scored fixtures match expectations.")
+        else:
+            failed = [r.fixture_id for r in scored if r.fp_count > 0 or r.fn_count > 0]
+            print(f"  RESULT: FAIL -- {len(failed)} fixture(s) with mismatches: {', '.join(failed)}")
     print()
 
 
@@ -1080,13 +1157,19 @@ def build_report_json(
     total_fp = sum(r.fp_count for r in scored)
     total_fn = sum(r.fn_count for r in scored)
 
-    global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
-    global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
-    global_f1 = (
-        2 * global_precision * global_recall / (global_precision + global_recall)
-        if (global_precision + global_recall) > 0
-        else 0.0
-    )
+    # Blocker 1: None (not perfect defaults) when zero scored fixtures
+    if len(scored) == 0:
+        global_precision: float | None = None
+        global_recall: float | None = None
+        global_f1: float | None = None
+    else:
+        global_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 1.0
+        global_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 1.0
+        global_f1 = (
+            2 * global_precision * global_recall / (global_precision + global_recall)
+            if (global_precision + global_recall) > 0
+            else 0.0
+        )
 
     categories: dict[str, dict[str, Any]] = {}
     for r in scored:
@@ -1116,12 +1199,12 @@ def build_report_json(
             "fixtures": len(results),
             "scored": len(scored),
             "pending": len(results) - len(scored),
-            "true_positives": total_tp,
-            "false_positives": total_fp,
-            "false_negatives": total_fn,
-            "precision": round(global_precision, 4),
-            "recall": round(global_recall, 4),
-            "f1": round(global_f1, 4),
+            "true_positives": total_tp if len(scored) > 0 else None,
+            "false_positives": total_fp if len(scored) > 0 else None,
+            "false_negatives": total_fn if len(scored) > 0 else None,
+            "precision": round(global_precision, 4) if global_precision is not None else None,
+            "recall": round(global_recall, 4) if global_recall is not None else None,
+            "f1": round(global_f1, 4) if global_f1 is not None else None,
         },
         "by_category": categories,
         "fixtures": [
@@ -1135,11 +1218,11 @@ def build_report_json(
                 "staleness_note": r.staleness_note,
                 "input_hash_match": r.input_hash_match,
                 "prompt_hash_match": r.prompt_hash_match,
-                "tp": r.tp_count,
-                "fp": r.fp_count,
-                "fn": r.fn_count,
-                "precision": round(r.precision, 4),
-                "recall": round(r.recall, 4),
+                "tp": r.tp_count if not r.is_pending else None,
+                "fp": r.fp_count if not r.is_pending else None,
+                "fn": r.fn_count if not r.is_pending else None,
+                "precision": round(r.precision, 4) if r.precision is not None else None,
+                "recall": round(r.recall, 4) if r.recall is not None else None,
                 "true_positives": r.true_positives,
                 "false_positives": r.false_positives,
                 "false_negatives": r.false_negatives,
@@ -1537,7 +1620,7 @@ def main() -> int:
 
     # Adjudication mode
     if args.adjudicate:
-        return _run_adjudication(Path(args.adjudicate), fixtures, args.adjudicate_by)
+        return _run_adjudication(Path(args.adjudicate), fixtures, args.adjudicate_by, fixture_filter=args.fixture)
 
     # Run evaluation
     if args.replay_dir:
@@ -1604,6 +1687,49 @@ def main() -> int:
     prompt_hashes = compute_prompt_hashes(fixtures)
     report = build_report_json(results, fixtures, prompt_hashes=prompt_hashes)
 
+    # Blocker 1: refuse to produce baselines or comparisons when any capture
+    # is pending. Pending captures have no adjudicated controlled kinds, so
+    # any metric derived from them would be meaningless.
+    pending_results = [r for r in results if r.is_pending]
+    if pending_results and (args.write_baseline or args.compare):
+        pending_ids = [r.fixture_id for r in pending_results]
+        print(
+            f"error: {len(pending_results)} capture(s) pending adjudication: {pending_ids}",
+            file=sys.stderr,
+        )
+        print(
+            "       Refusing to write baseline or compare. Run --adjudicate first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Blocker 1: refuse --strict when any capture is pending (including
+    # zero-findings captures -- they still need explicit adjudication).
+    if args.strict and pending_results:
+        pending_ids = [r.fixture_id for r in pending_results]
+        print(
+            f"error: --strict refuses pending captures: {pending_ids}",
+            file=sys.stderr,
+        )
+        print("       Adjudicate all captures before using --strict.", file=sys.stderr)
+        return 2
+
+    # Blocker 2: refuse comparison when any capture has hash divergence.
+    stale_results = [r for r in results if r.stale]
+    if stale_results and args.compare:
+        stale_ids = [r.fixture_id for r in stale_results]
+        print(
+            f"error: {len(stale_results)} capture(s) have hash divergence: {stale_ids}",
+            file=sys.stderr,
+        )
+        for r in stale_results:
+            print(f"       {r.fixture_id}: {r.staleness_note}", file=sys.stderr)
+        print(
+            "       Recapture via --live and re-adjudicate before comparing.",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -1647,13 +1773,34 @@ def main() -> int:
                 return 1
         return 0
 
+    # Blocker 1: zero scored fixtures is an execution error (exit 2), not PASS.
     scored = [r for r in results if not r.is_pending]
+    if len(scored) == 0:
+        print(
+            "error: zero scored fixtures -- all captures pending adjudication.",
+            file=sys.stderr,
+        )
+        print("       Run --adjudicate to assign controlled kinds.", file=sys.stderr)
+        return 2
+
     all_pass = all(r.fp_count == 0 and r.fn_count == 0 for r in scored)
     return 0 if all_pass else 1
 
 
-def _run_adjudication(capture_dir: Path, fixtures: list[Fixture], adjudicated_by: str) -> int:
-    """Interactive adjudication of pending captures (Contract 1, 3).
+def _run_adjudication(
+    capture_dir: Path,
+    fixtures: list[Fixture],
+    adjudicated_by: str,
+    fixture_filter: str | None = None,
+) -> int:
+    """Interactive adjudication of pending captures (Blocker 3).
+
+    - Only the selected fixture (--fixture) is processed; unselected capture
+      files are left byte-identical.
+    - Zero-finding captures require explicit maintainer confirmation.
+    - EOF / no input / abort leaves the capture pending and writes nothing.
+    - controlled_kind is validated against KNOWN_CONTROLLED_KINDS; unknown
+      values are rejected with a clear error and the capture is unchanged.
 
     Local manually administered files are trusted administrator input
     (Contract 8). No cryptographic signature is required.
@@ -1667,8 +1814,16 @@ def _run_adjudication(capture_dir: Path, fixtures: list[Fixture], adjudicated_by
         print(f"error: no capture files in {capture_dir}", file=sys.stderr)
         return 2
 
-    # Build a map of fixture_id -> expected controlled kinds for guidance
+    # Blocker 3: --fixture filters to only the selected fixture's capture.
+    if fixture_filter:
+        selected_path = capture_dir / f"{fixture_filter}.capture.json"
+        if not selected_path.exists():
+            print(f"error: no capture for fixture {fixture_filter!r} at {selected_path}", file=sys.stderr)
+            return 2
+        capture_files = [selected_path]
+
     fixture_map = {f.id: f for f in fixtures}
+    any_aborted = False
 
     for capture_path in capture_files:
         raw = json.loads(capture_path.read_text(encoding="utf-8"))
@@ -1690,13 +1845,51 @@ def _run_adjudication(capture_dir: Path, fixtures: list[Fixture], adjudicated_by
         if expected_kinds:
             print(f"    Expected controlled kinds: {expected_kinds}", file=sys.stderr)
 
+        # Blocker 3: zero-finding captures require explicit confirmation.
+        if len(findings) == 0:
+            print("    This capture has ZERO findings.", file=sys.stderr)
+            print("    Confirming adjudication means: 'no findings is correct'.", file=sys.stderr)
+            try:
+                confirm = input("    Confirm zero-findings adjudication? (yes/no): ").strip().lower()
+            except EOFError:
+                print(f"\n  Aborted: EOF on confirmation for {fixture_id}. Capture left pending.", file=sys.stderr)
+                return 2
+            if confirm != "yes":
+                print(f"  {fixture_id}: zero-findings adjudication refused. Capture left pending.", file=sys.stderr)
+                continue
+
         controlled_kinds: list[str | None] = []
+        aborted = False
         for i, finding in enumerate(findings):
             print(f"\n    Finding {i}: {finding['path']}:{finding['line']}", file=sys.stderr)
             print(f"      Title: {finding['title']}", file=sys.stderr)
             print(f"      Explanation: {finding['explanation'][:200]}...", file=sys.stderr)
-            kind = input("      Controlled kind (empty=other): ").strip()
+            print(f"      Known kinds: {sorted(KNOWN_CONTROLLED_KINDS)}", file=sys.stderr)
+            try:
+                kind = input("      Controlled kind (empty=other): ").strip()
+            except EOFError:
+                print(
+                    f"\n  Aborted: EOF on finding {i} for {fixture_id}. Capture left pending, nothing written.",
+                    file=sys.stderr,
+                )
+                aborted = True
+                break
+
+            if kind and kind not in KNOWN_CONTROLLED_KINDS:
+                print(
+                    f"      error: unknown controlled_kind {kind!r}.",
+                    file=sys.stderr,
+                )
+                print(f"      Known kinds: {sorted(KNOWN_CONTROLLED_KINDS)}", file=sys.stderr)
+                print(f"  {fixture_id}: invalid kind -- capture unchanged, left pending.", file=sys.stderr)
+                aborted = True
+                break
+
             controlled_kinds.append(kind if kind else None)
+
+        if aborted:
+            any_aborted = True
+            continue
 
         adjudicate_capture(
             capture_path,
@@ -1705,6 +1898,10 @@ def _run_adjudication(capture_dir: Path, fixtures: list[Fixture], adjudicated_by
         )
         print(f"    Adjudicated {fixture_id}", file=sys.stderr)
 
+    # Blocker 3: EOF or invalid kind during adjudication is an execution
+    # error (exit 2), not a silent success.
+    if any_aborted:
+        return 2
     return 0
 
 

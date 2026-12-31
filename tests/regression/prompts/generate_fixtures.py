@@ -61,6 +61,17 @@ def provenance(mode: str) -> dict:
     }
 
 
+def compute_input_sha256(files: list[dict]) -> str:
+    """Compute SHA-256 of fixture input content (same algorithm as harness)."""
+    parts: list[str] = []
+    for f in files:
+        parts.append(f"path:{f['path']}")
+        parts.append(f"status:{f.get('status', 'modified')}")
+        parts.append(f"patch:{f['patch']}")
+        parts.append(f"content:{f.get('content', '')}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
 def adjudicated(kind: str) -> dict:
     """Pre-adjudicated block for synthetic fixtures (born adjudicated)."""
     return {
@@ -694,6 +705,8 @@ def main() -> None:
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     for fn in ALL_FIXTURES:
         fixture = fn()
+        # Inject input_sha256 into provenance (Blocker 2: hash enforcement)
+        fixture["provenance"]["input_sha256"] = compute_input_sha256(fixture["input"]["files"])
         out_path = FIXTURES_DIR / f"{fixture['id']}.json"
         out_path.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote {out_path.name}")
