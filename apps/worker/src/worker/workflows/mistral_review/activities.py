@@ -39,7 +39,6 @@ from .prioritize import (
 from .review import (
     COMMENT_SAFE_BYTES,
     MAX_SUMMARY_PARTS,
-    PART_LINK_PLACEHOLDER,
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
@@ -609,7 +608,13 @@ def _required_id(payload: Any, key: str, error: str) -> int:
 async def _find_status_comment(
     session: GitHubSession,
     plan: ReviewPlan,
-) -> int | None:
+) -> tuple[int | None, int]:
+    """Find this delivery's status comment; also return the retained bot count.
+
+    The retained count comes from the same fresh read so the caller can run the
+    predictive retention preflight before creating a NEW status comment without
+    a second listing.
+    """
     target = plan.target
     marker = status_marker(target.delivery_id, target.mode)
     comments = await _list_comments(
@@ -620,8 +625,10 @@ async def _find_status_comment(
         if not _is_bot_comment(comment, plan.config):
             continue
         if marker in _string(comment, "body"):
-            return _required_id(comment, "id", "github_comment_id_missing")
-    return None
+            return _required_id(comment, "id", "github_comment_id_missing"), len(
+                _bot_issue_comments(comments, plan.config)
+            )
+    return None, len(_bot_issue_comments(comments, plan.config))
 
 
 async def _list_reactions(
@@ -696,8 +703,9 @@ async def _update_status_comment(
     if not state.head_sha:
         pr = _dict_response(await session.get_json(f"/repos/{repo_path}/pulls/{target.pr_number}"))
         state.head_sha = _head_sha(_dict_response(pr.get("head")))
+    retained = 0
     if state.status_comment_id is None:
-        state.status_comment_id = await _find_status_comment(session, plan)
+        state.status_comment_id, retained = await _find_status_comment(session, plan)
     body = render_status_comment(
         plan,
         input.status,
@@ -707,6 +715,12 @@ async def _update_status_comment(
     )
     _ensure_comment_size(body)
     if state.status_comment_id is None:
+        # Predictive retention preflight before creating a NEW status comment:
+        # refuse when retained + 1 would exceed the limit, so saturation never
+        # grows the retained count. Updates to an existing status comment
+        # create nothing and remain allowed at the limit. The status activity
+        # is best-effort: the caller logs the refusal and no comment is written.
+        _check_retention(retained, 1)
         payload = await session.post_json(
             f"/repos/{repo_path}/issues/{target.pr_number}/comments",
             {"body": body},
@@ -801,23 +815,147 @@ def _publication_conflict() -> workflows.WorkflowError:
 
 #: Retention threshold for retained review comments (bot-authored issue
 #: comments: canonical and history mains, immutable summary parts, status
-#: comments), evaluated BEFORE any new publication write. Each delivery
-#: retains ~1 status comment and each distinct revision retains up to
-#: MAX_SUMMARY_PARTS immutable parts plus at most one history main, so 2,000
-#: retained review comments represent hundreds of typical revisions while
-#: keeping the review footprint comfortably below (5x headroom under) the
-#: existing 10,000-comment pagination ceiling; the 100-page listing cap in
-#: _list_comments remains the absolute safety net for total comments. At
-#: saturation publication stops explicitly with manual-cleanup guidance and
-#: the existing coherent report is preserved (nothing is ever deleted
-#: automatically).
+#: comments). Each delivery retains ~1 status comment and each distinct
+#: revision retains up to MAX_SUMMARY_PARTS immutable parts plus at most one
+#: history main, so 2,000 retained review comments represent hundreds of
+#: typical revisions while keeping the review footprint comfortably below
+#: (5x headroom under) the existing 10,000-comment pagination ceiling; the
+#: 100-page listing cap in _list_comments remains the absolute safety net for
+#: total comments.
+#:
+#: The threshold is a PREDICTIVE preflight, not a transactional reservation:
+#: before any write belonging to an operation, the operation computes the new
+#: issue comments it requires (required_new) and refuses when
+#: retained + required_new would exceed the limit — so a refused operation
+#: leaves no partial inline/status/summary writes. Zero-new-write operations
+#: (in-place updates, identical republications) remain allowed at the limit.
+#: Concurrent publishers can still exceed the limit between the check and the
+#: writes; at saturation publication stops explicitly with manual-cleanup
+#: guidance and the existing coherent report is preserved (nothing is ever
+#: deleted automatically).
 MAX_RETAINED_REVIEW_COMMENTS = 2_000
+
+
+def _bot_issue_comments(comments: list[dict[str, Any]], config: ReviewConfig) -> list[dict[str, Any]]:
+    """Bot-authored issue comments with a valid ID — the retention-counted list."""
+    return [c for c in comments if _is_bot_comment(c, config) and isinstance(c.get("id"), int)]
+
+
+def _canonical_main_comment(comments: list[dict[str, Any]], config: ReviewConfig, marker: str) -> dict[str, Any] | None:
+    """Smallest bot comment ID carrying the classic summary marker for the mode."""
+    mains = [c for c in _bot_issue_comments(comments, config) if marker in _string(c, "body")]
+    return min(mains, key=lambda c: c["id"]) if mains else None
+
+
+def _find_part_comment(comments: list[dict[str, Any]], config: ReviewConfig, body: str) -> dict[str, Any] | None:
+    """Smallest bot comment ID whose body exactly matches an immutable part."""
+    matches = [c for c in _bot_issue_comments(comments, config) if _string(c, "body") == body]
+    return min(matches, key=lambda c: c["id"]) if matches else None
+
+
+def _comment_by_id(comments: list[dict[str, Any]], config: ReviewConfig, comment_id: int) -> dict[str, Any] | None:
+    return next((c for c in _bot_issue_comments(comments, config) if c["id"] == comment_id), None)
+
+
+def _retention_limit_error(retained: int, required_new: int) -> workflows.WorkflowError:
+    return workflows.WorkflowError(
+        f"review_comment_retention_limit: {retained} retained review comments + {required_new} required new "
+        f"write(s) would exceed the limit of {MAX_RETAINED_REVIEW_COMMENTS}; publication stopped to preserve "
+        "the existing coherent report. Manual cleanup required: delete obsolete mistral-review summary part "
+        "comments (immutable history) on this pull request, or raise MAX_RETAINED_REVIEW_COMMENTS after "
+        "auditing retention.",
+        non_retryable=True,
+    )
+
+
+def _check_retention(retained: int, required_new: int) -> None:
+    """Predictive retention preflight — NOT a transactional reservation.
+
+    Refuses when retained + required_new would exceed MAX_RETAINED_REVIEW_COMMENTS,
+    before any write belonging to the operation. Operations requiring zero new
+    comments (in-place updates, identical republications) remain allowed at the
+    limit. Concurrent publishers can still exceed the limit between the check
+    and the writes.
+    """
+    if retained + required_new > MAX_RETAINED_REVIEW_COMMENTS:
+        raise _retention_limit_error(retained, required_new)
+
+
+def _classify_summary_state(
+    comments: list[dict[str, Any]],
+    config: ReviewConfig,
+    marker: str,
+    main_head: str,
+    main_tail: str,
+    secondary: list[str],
+) -> tuple[int, dict[str, Any] | None, dict[int, int], list[tuple[int, str]], str, int]:
+    """Classify the remote state for one exact report render.
+
+    Returns (retained, canonical main, selected part IDs, missing parts,
+    composed main body, required_new). required_new counts the NEW issue
+    comments this publication would create — missing immutable parts plus a
+    possible main creation; zero for identical republications and in-place
+    main updates. The main body is composed by pure concatenation
+    (main_head + links + main_tail): rendered PR/analysis content is never
+    searched or substituted.
+    """
+    retained = len(_bot_issue_comments(comments, config))
+    main = _canonical_main_comment(comments, config, marker)
+    selected: dict[int, int] = {}
+    missing: list[tuple[int, str]] = []
+    for index, body in enumerate(secondary, start=2):
+        match = _find_part_comment(comments, config, body)
+        if match is None:
+            missing.append((index, body))
+        else:
+            selected[index] = match["id"]
+    total = 1 + len(secondary)
+    composed = main_head + (render_part_links(selected, total) if secondary else "") + main_tail
+    if not missing and main is not None and _string(main, "body") == composed:
+        required_new = 0
+    else:
+        required_new = len(missing) + (1 if main is None else 0)
+    return retained, main, selected, missing, composed, required_new
+
+
+async def _preflight_publication_retention(
+    session: GitHubSession,
+    plan: ReviewPlan,
+    main_head: str,
+    main_tail: str,
+    secondary: list[str],
+) -> None:
+    """Early predictive retention preflight before ANY write of a publish operation.
+
+    Computes the exact new issue comments the summary publication requires and
+    refuses when retained + required_new would exceed the limit — before inline
+    findings or summary parts are written, so a refused operation leaves no
+    partial inline/summary writes. The summary render must be fixed before this
+    preflight runs (inline outcomes must not alter the rendered report
+    afterwards). A fresh recheck inside _publish_summary_parts gates the
+    summary writes themselves on the latest remote state.
+    """
+    target = plan.target
+    comments = await _list_comments(
+        session,
+        f"/repos/{repository_path(target.repository)}/issues/{target.pr_number}/comments",
+    )
+    retained, _main, _selected, _missing, _composed, required_new = _classify_summary_state(
+        comments,
+        plan.config,
+        summary_marker(target.mode),
+        main_head,
+        main_tail,
+        secondary,
+    )
+    _check_retention(retained, required_new)
 
 
 async def _publish_summary_parts(
     session: GitHubSession,
     plan: ReviewPlan,
-    main_template: str,
+    main_head: str,
+    main_tail: str,
     secondary: list[str],
     revision: str,
     result: PublicationResult,
@@ -841,10 +979,11 @@ async def _publish_summary_parts(
     - Ambiguous write outcomes (invalid JSON, transient HTTP, network errors)
       are resolved by re-reading BEFORE concluding; indeterminate state
       preserves everything and propagates an explicit error.
-    - No automatic destructive cleanup exists. A deterministic retention
-      threshold (MAX_RETAINED_REVIEW_COMMENTS) is evaluated before any write;
-      at saturation publication stops explicitly with manual-cleanup guidance
-      while the existing coherent report is preserved.
+    - No automatic destructive cleanup exists. A predictive retention
+      preflight (MAX_RETAINED_REVIEW_COMMENTS) reserves the new writes this
+      publication requires BEFORE any write; at saturation publication stops
+      explicitly with manual-cleanup guidance while the existing coherent
+      report is preserved.
     """
     target = plan.target
     config = plan.config
@@ -855,20 +994,6 @@ async def _publish_summary_parts(
     total = 1 + len(secondary)
     if total > MAX_SUMMARY_PARTS:
         raise workflows.WorkflowError("summary_exceeds_part_limit", non_retryable=True)
-
-    def bot_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [c for c in comments if _is_bot_comment(c, config) and isinstance(c.get("id"), int)]
-
-    def canonical_main(comments: list[dict[str, Any]]) -> dict[str, Any] | None:
-        mains = [c for c in bot_comments(comments) if marker in _string(c, "body")]
-        return min(mains, key=lambda c: c["id"]) if mains else None
-
-    def find_part(comments: list[dict[str, Any]], body: str) -> dict[str, Any] | None:
-        matches = [c for c in bot_comments(comments) if _string(c, "body") == body]
-        return min(matches, key=lambda c: c["id"]) if matches else None
-
-    def comment_by_id(comments: list[dict[str, Any]], comment_id: int) -> dict[str, Any] | None:
-        return next((c for c in bot_comments(comments) if c["id"] == comment_id), None)
 
     async def list_comments() -> list[dict[str, Any]]:
         return await _list_comments(session, comments_path)
@@ -884,47 +1009,33 @@ async def _publish_summary_parts(
             result.notes.append(message)
 
     comments = await list_comments()
-    main = canonical_main(comments)
-
-    # Select the smallest bot comment ID matching each part's exact content.
-    selected: dict[int, int] = {}
-    missing: list[tuple[int, str]] = []
-    for index, body in enumerate(secondary, start=2):
-        match = find_part(comments, body)
-        if match is None:
-            missing.append((index, body))
-        else:
-            selected[index] = match["id"]
+    retained, main, selected, missing, composed, required_new = _classify_summary_state(
+        comments, config, marker, main_head, main_tail, secondary
+    )
 
     failures: list[int] = []  # definitive (nonretryable) secondary-part failures
 
     def compose_main() -> str:
-        if PART_LINK_PLACEHOLDER in main_template:
-            body = main_template.replace(PART_LINK_PLACEHOLDER, render_part_links(selected, total))
-        else:
-            body = main_template
+        # Pure concatenation around the generated envelope's link-injection
+        # point: rendered PR/analysis content is never searched or substituted.
+        body = main_head + (render_part_links(selected, total) if secondary else "") + main_tail
         if failures:
             body = body + "\n\n" + render_incomplete_notice(failures, total)
         return body
 
     # Fast path: this exact revision is already fully published -> no writes.
-    if not missing and main is not None and _string(main, "body") == compose_main():
+    if not missing and main is not None and _string(main, "body") == composed:
         result.summary_status = "existing"
         result.summary_parts = total
         return
 
-    # Retention threshold, evaluated before any write. At saturation, stop
-    # explicitly with actionable guidance; the existing coherent report is
-    # preserved because nothing is ever deleted automatically.
-    retained = len(bot_comments(comments))
-    if retained >= MAX_RETAINED_REVIEW_COMMENTS:
-        raise workflows.WorkflowError(
-            f"review_comment_retention_limit: {retained} retained review comments reached the limit of "
-            f"{MAX_RETAINED_REVIEW_COMMENTS}; publication stopped to preserve the existing coherent report. "
-            "Manual cleanup required: delete obsolete mistral-review summary part comments (immutable history) "
-            "on this pull request, or raise MAX_RETAINED_REVIEW_COMMENTS after auditing retention.",
-            non_retryable=True,
-        )
+    # Predictive retention preflight on the fresh read, immediately before the
+    # summary writes: reserve the new issue comments this publication requires
+    # (missing immutable parts + a possible main creation). Zero-new-write
+    # operations (in-place main updates) remain allowed at the limit; at
+    # saturation, stop explicitly with actionable guidance — the existing
+    # coherent report is preserved because nothing is ever deleted.
+    _check_retention(retained, required_new)
 
     async def ensure_part(index: int, body: str) -> bool:
         """Ensure the immutable part exists; return False on definitive failure."""
@@ -939,13 +1050,13 @@ async def _publish_summary_parts(
             fresh = await try_list_comments()
             if fresh is None:
                 raise error from None  # indeterminate: preserve everything, propagate
-            if find_part(fresh, body) is None:
+            if _find_part_comment(fresh, config, body) is None:
                 if isinstance(error, workflows.WorkflowError) and getattr(error, "non_retryable", False):
                     return False
                 raise error from None  # determinate: the write did not land
         # Re-read and select the smallest matching ID (concurrent duplicates).
         fresh = await list_comments()
-        match = find_part(fresh, body)
+        match = _find_part_comment(fresh, config, body)
         if match is None:
             raise workflows.WorkflowError("github_part_post_unconfirmed", non_retryable=False)
         selected[index] = match["id"]
@@ -963,10 +1074,10 @@ async def _publish_summary_parts(
     # part BEFORE committing main.
     comments = await list_comments()
     for index, comment_id in selected.items():
-        comment = comment_by_id(comments, comment_id)
+        comment = _comment_by_id(comments, config, comment_id)
         if comment is None or _string(comment, "body") != secondary[index - 2]:
             raise _publication_conflict()
-    main = canonical_main(comments)
+    main = _canonical_main_comment(comments, config, marker)
     composed = compose_main()
     _ensure_comment_size(composed)
 
@@ -984,7 +1095,7 @@ async def _publish_summary_parts(
             fresh = await try_list_comments()
             if fresh is None:
                 raise error from None  # indeterminate: preserve everything, propagate
-            current = canonical_main(fresh)
+            current = _canonical_main_comment(fresh, config, marker)
             if current is None or _string(current, "body") != composed:
                 raise _publication_conflict() from None
             note(
@@ -995,7 +1106,7 @@ async def _publish_summary_parts(
             main_written = True
         # Re-read to determine the canonical smallest bot ID after the POST.
         comments = await list_comments()
-        main = canonical_main(comments)
+        main = _canonical_main_comment(comments, config, marker)
         if main is None:
             raise workflows.WorkflowError("github_main_post_unconfirmed", non_retryable=False)
         if _string(main, "body") != composed:
@@ -1010,7 +1121,7 @@ async def _publish_summary_parts(
                 fresh = await try_list_comments()
                 if fresh is None:
                     raise error from None
-                current = canonical_main(fresh)
+                current = _canonical_main_comment(fresh, config, marker)
                 if current is None or _string(current, "body") != composed:
                     raise _publication_conflict() from None
     elif _string(main, "body") != composed:
@@ -1023,7 +1134,7 @@ async def _publish_summary_parts(
             fresh = await try_list_comments()
             if fresh is None:
                 raise error from None  # indeterminate: preserve everything, propagate
-            current = canonical_main(fresh)
+            current = _canonical_main_comment(fresh, config, marker)
             if current is None or _string(current, "body") != composed:
                 raise _publication_conflict() from None
             note(
@@ -1035,14 +1146,14 @@ async def _publish_summary_parts(
     # Post-commit fresh read: main must still be ours and every reference must
     # resolve to an exact same-revision part (mixed references are blockers).
     comments = await list_comments()
-    main = canonical_main(comments)
+    main = _canonical_main_comment(comments, config, marker)
     if main is None or _string(main, "body") != composed:
         raise _publication_conflict()
     links = parse_part_links(_string(main, "body"))
     for index, body in enumerate(secondary, start=2):
         if index in failures:
             continue
-        comment = comment_by_id(comments, links.get(index, -1))
+        comment = _comment_by_id(comments, config, links.get(index, -1))
         if comment is None or _string(comment, "body") != body:
             raise _publication_conflict()
 
@@ -1081,6 +1192,26 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
     )
     try:
         repo_path = repository_path(target.repository)
+        main_head = ""
+        main_tail = ""
+        secondary: list[str] = []
+        revision = ""
+        if config.post_summary:
+            # Render BEFORE any write: the early retention preflight must
+            # reserve the exact new issue comments this operation requires, so
+            # the rendered report must be final before the preflight runs.
+            # Inline outcomes therefore no longer alter the summary body
+            # (inline-422 notes remain in result.notes / PublicationResult).
+            main_head, main_tail, secondary, revision = render_summary_parts(
+                plan, input.head_sha, analysis, result.notes, files=input.files
+            )
+            if 1 + len(secondary) > MAX_SUMMARY_PARTS:
+                raise workflows.WorkflowError("summary_exceeds_part_limit", non_retryable=True)
+            # Early predictive preflight before ANY write of this operation,
+            # including inline findings: a refused operation leaves no partial
+            # inline/summary writes. _publish_summary_parts rechecks on a fresh
+            # read immediately before the summary writes.
+            await _preflight_publication_retention(session, plan, main_head, main_tail, secondary)
         if config.post_inline_comments:
             existing = await _list_comments(
                 session,
@@ -1120,10 +1251,7 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 result.inline_created += 1
 
         if config.post_summary:
-            main_template, secondary, revision = render_summary_parts(
-                plan, input.head_sha, analysis, result.notes, files=input.files
-            )
-            await _publish_summary_parts(session, plan, main_template, secondary, revision, result)
+            await _publish_summary_parts(session, plan, main_head, main_tail, secondary, revision, result)
         return result
     finally:
         await session.close()

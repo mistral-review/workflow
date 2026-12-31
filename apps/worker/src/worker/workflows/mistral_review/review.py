@@ -455,6 +455,13 @@ MAX_SUMMARY_PARTS = 64
 # incomplete-publication notice. Reserving them BEFORE splitting keeps every
 # final POST/PATCH body within COMMENT_SAFE_BYTES (a previous flat allowance
 # let a 64,000-byte render grow to 64,073 once markers were added).
+#
+# PART_LINK_PLACEHOLDER marks the link-injection point inside the GENERATED
+# split-report envelope only. render_summary_parts splits the generated main
+# prefix at this marker into (main_head, main_tail) and publication composes
+# main_head + links + main_tail by pure concatenation: rendered PR/analysis
+# content is never searched or substituted, so a legitimate path or analysis
+# text containing the literal marker is published verbatim.
 PART_LINK_PLACEHOLDER = "{{PART_LINKS}}"
 _LINK_RESERVE_PER_PART = 96
 _LINKS_HEADER_RESERVE = 48
@@ -629,8 +636,11 @@ def _secondary_shell(mode: str, revision: str, head_sha: str, index: int, total:
 def _main_shell(mode: str, revision: str, head_sha: str, total: int) -> tuple[str, str]:
     """(prefix, suffix) around the canonical main comment's content units.
 
-    The prefix embeds the part-link placeholder; publication replaces it with
-    the exact selected comment IDs after the fresh read.
+    The prefix embeds the part-link placeholder exactly once, inside this
+    fully generated envelope. render_summary_parts splits the prefix at that
+    single generated occurrence into (main_head, main_tail); publication then
+    composes main_head + links + main_tail by concatenation, so no rendered
+    PR/analysis content is ever searched or substituted.
     """
     prefix = "\n".join(
         [
@@ -672,17 +682,20 @@ def render_summary_parts(
     notes: list[str],
     *,
     files: list[ChangedFile] | None = None,
-) -> tuple[str, list[str], str]:
+) -> tuple[str, str, list[str], str]:
     """Render the summary for the immutable canonical-report protocol.
 
-    Returns (main template, secondary part bodies, revision identity).
+    Returns (main_head, main_tail, secondary part bodies, revision identity).
+    The canonical main body is composed at publication by pure concatenation:
+    main_head + part links + main_tail (links only when secondary parts exist).
 
-    - Single-part reports return the render_summary body unchanged (byte-
-      identical to the standard within-budget comment) and no secondary parts.
-    - Split reports return a main template containing PART_LINK_PLACEHOLDER
-      (replaced at publication with the exact selected comment IDs) plus the
-      immutable secondary part bodies, each visibly carrying revision, index,
-      total and commit SHA.
+    - Single-part reports return (render_summary body, "", [], revision): the
+      body is byte-identical to the standard within-budget comment.
+    - Split reports split the GENERATED main prefix at its single
+      PART_LINK_PLACEHOLDER occurrence into (main_head, main_tail). The split
+      happens here, on fully generated envelope text, so publication never
+      searches rendered content: a literal marker inside PR-derived paths or
+      analysis text is published verbatim, never substituted.
 
     All final metadata (markers, headings, links reserve, notice reserve) is
     reserved BEFORE splitting, so every final POST/PATCH body stays within
@@ -691,7 +704,7 @@ def render_summary_parts(
     mode = plan.target.mode
     body = render_summary(plan, head_sha, analysis, notes, files=files)
     if len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES:
-        return body, [], _summary_revision(mode, head_sha, [body])
+        return body, "", [], _summary_revision(mode, head_sha, [body])
     units = _split_summary_units(plan, head_sha, analysis, notes, files)
 
     # Exact shell measurement at worst-case digit widths (index/total <= 64).
@@ -711,9 +724,12 @@ def render_summary_parts(
     total = len(packed)
 
     main_prefix, main_suffix = _main_shell(mode, revision, head_sha, total)
-    main_template = main_prefix + "\n" + "\n".join(packed[0]) + main_suffix
+    # Structural split of the fully generated prefix at its single placeholder
+    # occurrence: unpacking fails loudly if the envelope ever embeds it twice.
+    main_head, link_tail = main_prefix.split(PART_LINK_PLACEHOLDER)
+    main_tail = link_tail + "\n" + "\n".join(packed[0]) + main_suffix
     secondary = []
     for index, unit_lines in enumerate(packed[1:], start=2):
         prefix, suffix = _secondary_shell(mode, revision, head_sha, index, total)
         secondary.append(prefix + "\n" + "\n".join(unit_lines) + suffix)
-    return main_template, secondary, revision
+    return main_head, main_tail, secondary, revision

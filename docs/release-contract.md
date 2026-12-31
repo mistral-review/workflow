@@ -437,7 +437,14 @@ a deterministic first pass:
   so readers follow only the main links to obtain one complete same-revision
   report. Noncanonical mains (from concurrent initial creations) are retained
   untouched as history — never deleted, never updated. Historical parts remain
-  visibly revision-scoped via their markers and SHA headings.
+  visibly revision-scoped via their markers and SHA headings. The main body is
+  composed by PURE CONCATENATION around the generated split-report envelope's
+  link-injection point (`main_head + links + main_tail`): the render splits the
+  fully generated envelope prefix at its single link marker, so publication
+  never searches or substitutes rendered content — a legitimate PR path or
+  analysis text containing the literal marker (for example
+  `src/{{PART_LINKS}}.py`) is published verbatim, in split and non-split
+  reports alike.
 - **Verification and conflict semantics.** A fresh read before commit verifies
   the existence and exact content of every selected part. A post-commit fresh
   read verifies main and its references: if another complete revision now owns
@@ -455,12 +462,28 @@ a deterministic first pass:
   with an explicit note; not confirmed -> explicit retryable conflict;
   read failure or indeterminate state -> preserve everything and propagate an
   explicit error, never a silent success.
-- **Retention threshold (no destructive cleanup).** There is no automatic
-  deletion of any comment. Before any publication write, the worker counts all
-  retained review comments (bot-authored issue comments: canonical and history
-  mains, immutable parts, status comments) against
-  `MAX_RETAINED_REVIEW_COMMENTS = 2000`. Justification: each delivery retains
-  ~1 status comment and each distinct revision retains up to `MAX_SUMMARY_PARTS`
+- **Retention threshold: predictive preflight reserving new writes (no
+  destructive cleanup).** There is no automatic deletion of any comment. The
+  limit is a PREDICTIVE preflight, not a transactional reservation: before any
+  write belonging to an operation, the worker counts all retained review
+  comments (bot-authored issue comments: canonical and history mains,
+  immutable parts, status comments) and computes `required_new` — the new issue
+  comments that operation requires (missing immutable parts + a possible main
+  creation; zero for identical republications and in-place main updates) — and
+  refuses when `retained + required_new > MAX_RETAINED_REVIEW_COMMENTS = 2000`.
+  The check runs EARLY, before any write of the publish operation (including
+  inline findings), so a refused operation leaves no partial inline/status/
+  summary writes; the summary render is fixed before the preflight so
+  `required_new` is exact (inline outcomes no longer alter the rendered
+  report — inline-422 notes remain in `PublicationResult.notes`). It is
+  rechecked on a fresh read immediately before the summary writes, and a
+  separate preflight gates NEW status-comment creation (updates to an existing
+  status comment create nothing and stay allowed). Operations requiring zero
+  new comments remain allowed AT the limit (2,000); above it, everything stops
+  pending manual cleanup. Concurrent publishers can still exceed the limit
+  between the check and the writes — the limit is predictive, not
+  transactional. Justification for 2,000: each delivery retains ~1 status
+  comment and each distinct revision retains up to `MAX_SUMMARY_PARTS`
   (64) immutable parts plus at most one history main, so 2,000 retained review
   comments represent hundreds of typical revisions while keeping the review
   footprint comfortably below (5x headroom under) the existing 10,000-comment

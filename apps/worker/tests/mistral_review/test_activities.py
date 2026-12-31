@@ -34,9 +34,11 @@ from worker.workflows.mistral_review.models import (
 )
 from worker.workflows.mistral_review.review import (
     COMMENT_SAFE_BYTES,
+    PART_LINK_PLACEHOLDER,
     parse_part_links,
     parse_summary_part_marker,
     render_summary,
+    render_summary_parts,
 )
 
 fetch_context_logic = activities.fetch_review_context.__original_func__
@@ -220,11 +222,11 @@ class FakeSession:
         if path.endswith("/pulls/42/files"):
             return self.files
         if path.endswith("/pulls/42/comments"):
-            return self.review_comments
+            return _paginate(self.review_comments, params)
         if path.endswith("/issues/42/comments"):
             if self.fail_reads_after_ambiguous and self._ambiguous_raised:
                 raise workflows.WorkflowError("github_http_503", non_retryable=False)
-            return self.issue_comments
+            return _paginate(self.issue_comments, params)
         if path.endswith("/pulls/42"):
             return self.pr
         if "/contents/" in path:
@@ -1151,6 +1153,35 @@ def test_ensure_comment_size_guard():
         activities._ensure_comment_size("é" * 40_000)  # 80,000 UTF-8 bytes
 
 
+def _paginate(items, params):
+    """Slice a fake comment list the way GitHub paginates (per_page/page)."""
+    if not params:
+        return items
+    page = params.get("page", 1)
+    per_page = params.get("per_page", 100)
+    start = (page - 1) * per_page
+    return items[start : start + per_page]
+
+
+def fill_retained_comments(session, count, start_id=10_000):
+    """Pre-populate retained bot-authored issue comments (immutable history).
+
+    The bodies carry no review markers, so they count toward the retention
+    threshold without being mistaken for a canonical main, a summary part or
+    a status comment.
+    """
+    session.issue_comments[:] = [
+        {
+            "id": start_id + index,
+            "body": f"historical review comment {index}",
+            "user": {"login": "mistral-review[bot]"},
+            "performed_via_github_app": {"id": 123},
+        }
+        for index in range(count)
+    ]
+    session.next_issue_comment_id = start_id + count
+
+
 def fill_long_path_pr_session(session, path_length, count=300, multibyte=False):
     """Many files with long paths, tiny valid patches, no contents."""
     session.pr["changed_files"] = count
@@ -1867,3 +1898,359 @@ async def test_e2e_ambiguous_write_failed_reread_preserves_everything(fake_sessi
         PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
     )
     assert healed.summary_status == "existing"
+
+
+def skipped_long_path_files(path_length, count, prefix="p", reviewable=True):
+    """ChangedFile fixtures: many skipped long-path files (+ one reviewable file).
+
+    path_length=430 with 299 skipped files renders exactly two secondary
+    parts (path_length=190 renders one), which the retention boundary tests
+    rely on (asserted where used). PublishReviewInput.files caps at 300.
+    """
+    files = [
+        ChangedFile(
+            path="src/" + prefix * (path_length - 12) + f"/{index:04d}.py",
+            status="modified",
+            additions=1,
+            deletions=0,
+            new_line_ranges=[LineRange(start=1, end=1)],
+            patch_available=True,
+            context_included=False,
+            skip_reason="over context budget",
+        )
+        for index in range(count)
+    ]
+    if reviewable:
+        files.append(
+            ChangedFile(
+                path="src/app.py",
+                status="modified",
+                additions=1,
+                deletions=0,
+                new_line_ranges=[LineRange(start=10, end=11)],
+                patch_available=True,
+                context_included=True,
+                content_included=True,
+            )
+        )
+    return files
+
+
+async def test_e2e_retention_refuses_two_new_parts_at_1999_before_any_write(fake_session):
+    """P2-1 repro: 1,999 retained + two missing parts + existing main.
+
+    The predictive preflight must refuse BEFORE any write belonging to the
+    operation — including a pending inline finding — leaving zero partial
+    inline/summary writes and the existing coherent report untouched.
+    """
+    plan = make_plan()
+    analysis = ReviewAnalysis(
+        verdict="patch_incorrect",
+        summary="One issue was found.",
+        findings=[finding()],
+    )
+    files_a = skipped_long_path_files(430, 299, prefix="a")
+    head, tail, secondary, _ = render_summary_parts(plan, "a" * 40, analysis, [], files=files_a)
+    assert len(secondary) == 2  # the scenario needs exactly two missing parts
+
+    # Publish revision A: main + 2 immutable parts, then pad history so the
+    # retained count is exactly 1,999.
+    first = await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=files_a, analysis=analysis))
+    assert first.summary_status == "created"
+    assert first.inline_created == 1
+    retained_after_first = len(fake_session.issue_comments)
+    historical = [
+        {
+            "id": 10_000 + index,
+            "body": f"historical review comment {index}",
+            "user": {"login": "mistral-review[bot]"},
+            "performed_via_github_app": {"id": 123},
+        }
+        for index in range(1_999 - retained_after_first)
+    ]
+    fake_session.issue_comments[:] = historical + list(fake_session.issue_comments)
+    fake_session.next_issue_comment_id = 10_000 + len(historical)
+    assert len(fake_session.issue_comments) == 1_999
+    main_before = _main_body([c["body"] for c in fake_session.issue_comments])
+    posts_before = len(fake_session.posts)
+    inline_before = len(fake_session.review_comments)
+
+    # Revision B: new SHA and path prefix -> new revision, two missing parts,
+    # existing main (in-place update) -> required_new = 2; 1,999 + 2 > 2,000.
+    files_b = skipped_long_path_files(430, 299, prefix="b")
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha="b" * 40, files=files_b, analysis=analysis))
+    error = excinfo.value
+    assert getattr(error, "non_retryable", False) is True
+    message = getattr(error, "message", str(error))
+    assert "review_comment_retention_limit" in message
+    assert "1999" in message and "2" in message
+    assert "Manual cleanup" in message
+
+    # Zero partial writes: no new issue comment, no inline finding, main intact.
+    assert len(fake_session.issue_comments) == 1_999
+    assert len(fake_session.posts) == posts_before
+    assert len(fake_session.review_comments) == inline_before
+    assert _main_body([c["body"] for c in fake_session.issue_comments]) == main_before
+
+
+async def test_e2e_retention_refuses_at_2000_before_inline_then_allows_zero_new(fake_session):
+    """P2-1 repro: at 2,000 retained, an operation needing new writes is refused
+    BEFORE the inline finding is published; zero-new-write operations (identical
+    republication, in-place main update) still succeed at the limit."""
+    plan = make_plan()
+    analysis = ReviewAnalysis(
+        verdict="patch_incorrect",
+        summary="One issue was found.",
+        findings=[finding()],
+    )
+    files_a = skipped_long_path_files(430, 299, prefix="a")
+
+    first = await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=files_a, analysis=analysis))
+    assert first.summary_status == "created"
+    retained_after_first = len(fake_session.issue_comments)
+    historical = [
+        {
+            "id": 10_000 + index,
+            "body": f"historical review comment {index}",
+            "user": {"login": "mistral-review[bot]"},
+            "performed_via_github_app": {"id": 123},
+        }
+        for index in range(2_000 - retained_after_first)
+    ]
+    fake_session.issue_comments[:] = historical + list(fake_session.issue_comments)
+    fake_session.next_issue_comment_id = 10_000 + len(historical)
+    assert len(fake_session.issue_comments) == 2_000
+
+    # (1) New revision needing two new parts at 2,000: refused before inline.
+    files_b = skipped_long_path_files(430, 299, prefix="b")
+    inline_before = len(fake_session.review_comments)
+    posts_before = len(fake_session.posts)
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha="b" * 40, files=files_b, analysis=analysis))
+    assert "review_comment_retention_limit" in getattr(excinfo.value, "message", str(excinfo.value))
+    assert len(fake_session.issue_comments) == 2_000
+    assert len(fake_session.posts) == posts_before
+    assert len(fake_session.review_comments) == inline_before  # inline NOT published
+
+    # (2) Identical republication of revision A at 2,000: zero new writes,
+    # allowed; the pending inline finding already exists (idempotent marker).
+    again = await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=files_a, analysis=analysis))
+    assert again.summary_status == "existing"
+    assert len(fake_session.issue_comments) == 2_000
+
+    # (3) In-place main update with zero new comments at 2,000: a single-part
+    # report whose main exists but whose body changed (new commit SHA) is a
+    # pure PATCH -> required_new = 0 -> allowed at the limit.
+    small_files = [changed_file()]
+    single = await publish_logic(PublishReviewInput(plan=plan, head_sha="c" * 40, files=small_files, analysis=analysis))
+    # No main exists yet for this single-part render? The canonical main is the
+    # split report's main (same classic marker) -> in-place PATCH, zero new.
+    assert single.summary_status == "updated"
+    assert len(fake_session.issue_comments) == 2_000
+    assert len(fake_session.patches) >= 1
+
+
+async def test_e2e_retention_boundary_1999_allows_exactly_one_new_write(fake_session):
+    """At 1,999 retained, an operation requiring exactly one new comment fits
+    (1,999 + 1 = 2,000 <= limit) and succeeds; the count lands exactly on 2,000."""
+    plan = make_plan(post_inline_comments=False)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    files_a = skipped_long_path_files(190, 299, prefix="a")  # one secondary part
+    _head, _tail, secondary_a, _rev = render_summary_parts(plan, "a" * 40, analysis, [], files=files_a)
+    assert len(secondary_a) == 1  # the scenario needs exactly one missing part
+
+    first = await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=files_a, analysis=analysis))
+    assert first.summary_status == "created"
+    retained_after_first = len(fake_session.issue_comments)  # main + 1 part = 2
+    historical = [
+        {
+            "id": 10_000 + index,
+            "body": f"historical review comment {index}",
+            "user": {"login": "mistral-review[bot]"},
+            "performed_via_github_app": {"id": 123},
+        }
+        for index in range(1_999 - retained_after_first)
+    ]
+    fake_session.issue_comments[:] = historical + list(fake_session.issue_comments)
+    fake_session.next_issue_comment_id = 10_000 + len(historical)
+    assert len(fake_session.issue_comments) == 1_999
+
+    # Revision B needs exactly one new part (main updated in place).
+    files_b = skipped_long_path_files(190, 299, prefix="b")
+    second = await publish_logic(PublishReviewInput(plan=plan, head_sha="b" * 40, files=files_b, analysis=analysis))
+    assert second.summary_status == "updated"
+    assert len(fake_session.issue_comments) == 2_000  # exactly at the limit
+
+    # Now at 2,000: another new revision needing one new part is refused.
+    files_c = skipped_long_path_files(190, 299, prefix="c")
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha="c" * 40, files=files_c, analysis=analysis))
+    assert "review_comment_retention_limit" in getattr(excinfo.value, "message", str(excinfo.value))
+    assert len(fake_session.issue_comments) == 2_000
+
+
+async def test_e2e_retention_refuses_main_creation_at_2000(fake_session):
+    """At 2,000 retained with no canonical main, a publication needing a main
+    creation (required_new = 1) is refused before any write."""
+    plan = make_plan(post_inline_comments=False)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fill_retained_comments(fake_session, 2_000)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=[changed_file()], analysis=analysis))
+    error = excinfo.value
+    assert getattr(error, "non_retryable", False) is True
+    assert "review_comment_retention_limit" in getattr(error, "message", str(error))
+    assert len(fake_session.issue_comments) == 2_000
+    assert fake_session.posts == []
+
+    # One below the limit, the same publication succeeds and lands on 2,000.
+    fake_session.issue_comments.pop()
+    assert len(fake_session.issue_comments) == 1_999
+    result = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha="a" * 40, files=[changed_file()], analysis=analysis)
+    )
+    assert result.summary_status == "created"
+    assert len(fake_session.issue_comments) == 2_000
+
+
+async def test_e2e_retention_refuses_zero_new_writes_above_2000(fake_session):
+    """Above the limit (2,001 retained, reachable via concurrent publishers),
+    even a zero-new-write identical republication is refused: the predictive
+    formula retained + required_new > limit stops everything pending manual
+    cleanup, and the existing coherent report is preserved."""
+    plan = make_plan(post_inline_comments=False)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    first = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha="a" * 40, files=[changed_file()], analysis=analysis)
+    )
+    assert first.summary_status == "created"
+    main_before = _main_body([c["body"] for c in fake_session.issue_comments])
+    retained_after_first = len(fake_session.issue_comments)
+    historical = [
+        {
+            "id": 10_000 + index,
+            "body": f"historical review comment {index}",
+            "user": {"login": "mistral-review[bot]"},
+            "performed_via_github_app": {"id": 123},
+        }
+        for index in range(2_001 - retained_after_first)
+    ]
+    fake_session.issue_comments[:] = historical + list(fake_session.issue_comments)
+    fake_session.next_issue_comment_id = 10_000 + len(historical)
+    assert len(fake_session.issue_comments) == 2_001
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha="a" * 40, files=[changed_file()], analysis=analysis))
+    assert "review_comment_retention_limit" in getattr(excinfo.value, "message", str(excinfo.value))
+    assert len(fake_session.issue_comments) == 2_001
+    assert _main_body([c["body"] for c in fake_session.issue_comments]) == main_before
+
+
+async def test_e2e_retention_status_starting_refused_at_2000(fake_session):
+    """P2-1 repro: at 2,000 retained, a 'starting' status must not create a new
+    status comment (2,001); at 1,999 it may (landing exactly on 2,000); updating
+    an existing status comment at 2,000 creates nothing and stays allowed."""
+    plan = status_plan()
+    fill_retained_comments(fake_session, 2_000)
+
+    # At the limit: the best-effort status activity logs the refusal and
+    # returns state without a status comment; nothing is written.
+    starting = await review_status_logic(ReviewStatusInput(plan=plan, status="starting"))
+    assert starting.status_comment_id is None
+    assert len(fake_session.issue_comments) == 2_000
+
+    # One below the limit: creation succeeds and lands exactly on 2,000.
+    fake_session.issue_comments.pop()
+    starting = await review_status_logic(ReviewStatusInput(plan=plan, status="starting"))
+    assert starting.status_comment_id is not None
+    assert len(fake_session.issue_comments) == 2_000
+
+    # At the limit with an existing status comment: updates PATCH in place.
+    running = await review_status_logic(ReviewStatusInput(plan=plan, status="running", state=starting))
+    assert running.status_comment_id == starting.status_comment_id
+    assert len(fake_session.issue_comments) == 2_000
+
+
+async def test_e2e_placeholder_in_pr_content_published_verbatim_non_split(fake_session):
+    """P2-2 repro (non-split): a legitimate excluded path named
+    src/{{PART_LINKS}}.py and analysis text containing the marker must be
+    published verbatim — never substituted. The single-part body stays
+    byte-identical to the standard render."""
+    plan = make_plan(post_inline_comments=False)
+    marker_path = f"src/{PART_LINK_PLACEHOLDER}.py"
+    files = [
+        changed_file(),
+        ChangedFile(
+            path=marker_path,
+            status="modified",
+            additions=1,
+            deletions=0,
+            new_line_ranges=[LineRange(start=1, end=1)],
+            patch_available=True,
+            context_included=False,
+            skip_reason="over context budget",
+        ),
+    ]
+    analysis = ReviewAnalysis(
+        verdict="patch_correct",
+        summary=f"See {PART_LINK_PLACEHOLDER} for details.",
+        findings=[],
+    )
+
+    result = await publish_logic(PublishReviewInput(plan=plan, head_sha="abc123", files=files, analysis=analysis))
+
+    assert result.summary_status == "created"
+    assert result.summary_parts == 1
+    assert len(fake_session.issue_comments) == 1
+    body = fake_session.issue_comments[0]["body"]
+    assert marker_path in body  # literal path preserved, not turned into src/.py
+    assert f"See {PART_LINK_PLACEHOLDER} for details." in body
+    assert "src/.py" not in body
+    # Byte-identical to the standard within-budget render.
+    assert body == render_summary(plan, "abc123", analysis, [], files=files)
+
+
+async def test_e2e_placeholder_in_pr_content_published_verbatim_split(fake_session, monkeypatch):
+    """P2-2 repro (split): with a split report, links are injected exactly once
+    at the generated envelope point; marker occurrences originating in PR
+    content (excluded path, analysis text) survive verbatim in the parts."""
+    fill_long_path_pr_session(fake_session, 190, count=299)
+    marker_path = f"src/{PART_LINK_PLACEHOLDER}.py"
+    fake_session.files.append(
+        {
+            "filename": marker_path,
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n+x",
+        }
+    )
+    fake_session.pr["changed_files"] = 300
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(
+        verdict="patch_correct",
+        summary=f"See {PART_LINK_PLACEHOLDER} for details.",
+        findings=[],
+    )
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_status == "created"
+    assert publication.summary_parts == len(bodies) >= 2
+    for body in bodies:
+        assert len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES
+    # PR-content marker occurrences are published verbatim somewhere in the report.
+    assert any(marker_path in body for body in bodies)
+    assert any(f"See {PART_LINK_PLACEHOLDER} for details." in body for body in bodies)
+    # The old bug symptom (global substitution) never appears.
+    assert all("src/.py" not in body for body in bodies)
+    # Links were injected exactly once, at the generated envelope point, and
+    # every link resolves to an exact same-revision part.
+    main = _main_body(bodies)
+    ok, links = _links_resolve(main, {c["id"]: c["body"] for c in fake_session.issue_comments})
+    assert ok
+    assert sorted(links) == list(range(2, publication.summary_parts + 1))
+    assert main.count("- [Part ") == len(links)

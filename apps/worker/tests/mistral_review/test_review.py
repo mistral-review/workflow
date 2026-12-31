@@ -508,10 +508,10 @@ def test_render_summary_parts_passthrough_when_within_budget():
     plan = status_plan()
     result = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
     files = [changed_file()]
-    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
-    assert main_template == render_summary(plan, STATUS_SHA, result, [], files=files)
+    main_head, main_tail, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert main_head + main_tail == render_summary(plan, STATUS_SHA, result, [], files=files)
+    assert main_tail == ""
     assert secondary == []
-    assert PART_LINK_PLACEHOLDER not in main_template
     assert re.fullmatch(r"[0-9a-f]{16}", revision)
 
 
@@ -527,14 +527,20 @@ def test_render_summary_parts_splits_oversized_report_with_full_paths():
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    main_head, main_tail, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
 
     assert len(secondary) >= 1
     assert re.fullmatch(r"[0-9a-f]{16}", revision)
-    assert PART_LINK_PLACEHOLDER in main_template
+    # The generated envelope placeholder is split out structurally; no
+    # placeholder substitution happens across rendered content.
+    assert PART_LINK_PLACEHOLDER not in main_head + main_tail
     total = 1 + len(secondary)
     assert total <= MAX_SUMMARY_PARTS
-    for body in [main_template, *secondary]:
+    # The composed main (worst-case 10-digit comment IDs in every link) and
+    # every secondary part stay within the safe byte budget.
+    worst_links = render_part_links({index: 10**10 for index in range(2, total + 1)}, total)
+    assert len((main_head + worst_links + main_tail).encode("utf-8")) <= COMMENT_SAFE_BYTES
+    for body in secondary:
         assert len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES
     for index, body in enumerate(secondary, start=2):
         assert "mistral-review-summary-part:v1" in body
@@ -543,8 +549,8 @@ def test_render_summary_parts_splits_oversized_report_with_full_paths():
     # Full paths are never truncated, even beyond the old 200-char cap.
     longest = files[-1].path
     assert len(longest) > 200
-    assert any(longest in body for body in [main_template, *secondary])
-    assert sum("<!-- mistral-review-summary:v1" in body for body in [main_template, *secondary]) == 1
+    assert any(longest in body for body in [main_head + main_tail, *secondary])
+    assert sum("<!-- mistral-review-summary:v1" in body for body in [main_head + main_tail, *secondary]) == 1
 
 
 def test_render_summary_parts_revision_identity_tracks_content():
@@ -560,16 +566,16 @@ def test_render_summary_parts_revision_identity_tracks_content():
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    main_a, secondary_a, revision_a = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
-    main_b, secondary_b, revision_b = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    head_a, tail_a, secondary_a, revision_a = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    head_b, tail_b, secondary_b, revision_b = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
     assert revision_a == revision_b
-    assert (main_a, secondary_a) == (main_b, secondary_b)
+    assert (head_a, tail_a, secondary_a) == (head_b, tail_b, secondary_b)
 
     other = ReviewAnalysis(verdict="patch_incorrect", summary="Looks good.", findings=[])
-    _, _, revision_c = render_summary_parts(plan, STATUS_SHA, other, [], files=files)
+    _, _, _, revision_c = render_summary_parts(plan, STATUS_SHA, other, [], files=files)
     assert revision_c != revision_a
 
-    _, _, revision_d = render_summary_parts(plan, "def789", result, [], files=files)
+    _, _, _, revision_d = render_summary_parts(plan, "def789", result, [], files=files)
     assert revision_d != revision_a
 
 
@@ -590,7 +596,7 @@ def test_part_links_render_and_parse_roundtrip():
     assert render_part_links({}, 3) == ""
 
 
-def test_part_links_embedded_in_main_template():
+def test_part_links_compose_structurally_into_main_envelope():
     plan = status_plan()
     files = [
         changed_file(
@@ -601,10 +607,57 @@ def test_part_links_embedded_in_main_template():
         for index in range(300)
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
-    assert PART_LINK_PLACEHOLDER in main_template
+    main_head, main_tail, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
     links = render_part_links({2: 555}, 1 + len(secondary))
-    final = main_template.replace(PART_LINK_PLACEHOLDER, links)
-    assert PART_LINK_PLACEHOLDER not in final
+    # Publication composes by pure concatenation around the generated
+    # envelope's link-injection point — no placeholder substitution.
+    final = main_head + links + main_tail
     assert parse_part_links(final) == {2: 555}
     assert len(final.encode("utf-8")) <= COMMENT_SAFE_BYTES
+
+
+def test_part_links_placeholder_in_pr_content_is_published_verbatim():
+    """A literal {{PART_LINKS}} in PR-derived content is never substituted.
+
+    Regression: a legitimate excluded path named src/{{PART_LINKS}}.py was
+    published as src/.py because publication globally replaced the placeholder
+    across rendered content (including non-split summaries).
+    """
+    plan = status_plan()
+    marker_path = f"src/{PART_LINK_PLACEHOLDER}.py"
+    result = ReviewAnalysis(
+        verdict="patch_correct",
+        summary=f"See {PART_LINK_PLACEHOLDER} for details.",
+        findings=[],
+    )
+
+    # Non-split: the standard body must stay byte-identical, marker included.
+    files = [changed_file(path=marker_path, context_included=False, skip_reason="over context budget")]
+    main_head, main_tail, secondary, _ = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert secondary == []
+    body = main_head + main_tail
+    assert body == render_summary(plan, STATUS_SHA, result, [], files=files)
+    assert marker_path in body
+    assert f"See {PART_LINK_PLACEHOLDER} for details." in body
+
+    # Split: the marker occurrences originating in PR content survive
+    # verbatim; only the generated envelope point receives the links.
+    files = [
+        changed_file(
+            path=f"src/{'p' * 190}/file-{index:04d}.py",
+            context_included=False,
+            skip_reason="over context budget",
+        )
+        for index in range(300)
+    ] + [changed_file(path=marker_path, context_included=False, skip_reason="over context budget")]
+    main_head, main_tail, secondary, _ = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert secondary, "expected a split report"
+    links = render_part_links({index: 1000 + index for index in range(2, 2 + len(secondary))}, 1 + len(secondary))
+    final = main_head + links + main_tail
+    assert marker_path in final or any(marker_path in part for part in secondary)
+    assert f"See {PART_LINK_PLACEHOLDER} for details." in final or any(
+        f"See {PART_LINK_PLACEHOLDER} for details." in part for part in secondary
+    )
+    # Links were injected exactly once, at the generated envelope point.
+    assert parse_part_links(final) == {index: 1000 + index for index in range(2, 2 + len(secondary))}
+    assert final.count("- [Part ") == len(secondary)
