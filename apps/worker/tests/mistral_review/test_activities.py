@@ -30,6 +30,7 @@ from worker.workflows.mistral_review.models import (
     ReviewStatusState,
     ReviewTarget,
 )
+from worker.workflows.mistral_review.review import render_summary
 
 fetch_context_logic = activities.fetch_review_context.__original_func__
 analyze_logic = activities.analyze_review.__original_func__
@@ -584,3 +585,125 @@ async def test_fetch_context_reports_omitted_content_even_with_patch(fake_sessio
     assert context.files[0].context_included is True
     assert context.files[0].content_included is False
     assert any("omitted because" in item for item in context.coverage_limits)
+
+
+def fill_large_pr_session(session):
+    """Synthetic large diff fixture: API order deliberately puts the critical file last."""
+    session.pr["changed_files"] = 4
+    session.files = [
+        {
+            "filename": "docs/guide.md",
+            "status": "modified",
+            "additions": 5,
+            "deletions": 1,
+            "patch": "@@ -1 +1,5 @@\n" + "+guide line\n" * 5,
+        },
+        {
+            "filename": "src/generated/model.py",
+            "status": "modified",
+            "additions": 400,
+            "deletions": 0,
+            "patch": "@@ -1 +1,400 @@\n" + "+generated line\n" * 400,
+        },
+        {
+            "filename": "src/app.py",
+            "status": "modified",
+            "additions": 30,
+            "deletions": 2,
+            "patch": "@@ -1 +1,30 @@\n" + "+app line\n" * 30,
+        },
+        {
+            "filename": "src/auth/login.py",
+            "status": "modified",
+            "additions": 50,
+            "deletions": 10,
+            "patch": "@@ -1 +1,50 @@\n" + "+auth line\n" * 50,
+        },
+    ]
+    session.contents = {
+        "docs/guide.md": content_payload("guide content\n"),
+        "src/generated/model.py": content_payload("generated content\n"),
+        "src/app.py": content_payload("app content\n"),
+        "src/auth/login.py": content_payload("auth content\n"),
+    }
+
+
+async def test_large_pr_over_budget_reviews_priority_files_and_reports_coverage(fake_session):
+    fill_large_pr_session(fake_session)
+    plan = make_plan(max_diff_chars=4_000)
+
+    context = await fetch_context_logic(plan)
+
+    assert [file.path for file in context.files] == [
+        "docs/guide.md",
+        "src/generated/model.py",
+        "src/app.py",
+        "src/auth/login.py",
+    ]
+    by_path = {file.path: file for file in context.files}
+    # The huge generated file is skipped; the critical auth file is reviewed
+    # even though it comes last in API order.
+    assert by_path["src/generated/model.py"].context_included is False
+    assert by_path["src/generated/model.py"].content_included is False
+    assert by_path["src/generated/model.py"].skip_reason == "over context budget"
+    for path in ("docs/guide.md", "src/app.py", "src/auth/login.py"):
+        assert by_path[path].context_included is True
+        assert by_path[path].content_included is True
+        assert by_path[path].skip_reason == ""
+
+    assert context.coverage_limits == [
+        "Total context budget reached; 1 of 4 file sections were omitted; "
+        "the highest-priority files were reviewed first."
+    ]
+
+    # Sections entered the context in priority order, not API order.
+    assert "## File: src/generated/model.py" not in context.context_text
+    auth_index = context.context_text.index("## File: src/auth/login.py")
+    app_index = context.context_text.index("## File: src/app.py")
+    guide_index = context.context_text.index("## File: docs/guide.md")
+    assert auth_index < app_index < guide_index
+
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
+    body = render_summary(plan, context.head_sha, analysis, [], files=context.files)
+
+    assert "**Verdict: OK** | **Findings: 0** | **Commit:** `abc123` | **Coverage: 3/4 files reviewed**" in body
+    expected_coverage = "\n".join(
+        [
+            "**File coverage: 3 of 4 files reviewed, 1 skipped.** The diff exceeded the 4000-char "
+            "context budget; files entered the budget in priority order, highest priority first.",
+            "",
+            "| File | Status | Reason |",
+            "| --- | --- | --- |",
+            "| `docs/guide.md` | reviewed |  |",
+            "| `src/generated/model.py` | skipped | generated/vendored path; over context budget |",
+            "| `src/app.py` | reviewed |  |",
+            "| `src/auth/login.py` | reviewed | critical path |",
+        ]
+    )
+    assert expected_coverage in body
+
+
+async def test_large_pr_within_budget_keeps_api_order_and_full_coverage(fake_session):
+    fill_large_pr_session(fake_session)
+    plan = make_plan()
+
+    context = await fetch_context_logic(plan)
+
+    assert all(file.context_included for file in context.files)
+    assert all(file.content_included for file in context.files)
+    assert all(file.skip_reason == "" for file in context.files)
+    assert context.coverage_limits == []
+
+    # Within budget, sections keep their GitHub API order.
+    guide_index = context.context_text.index("## File: docs/guide.md")
+    generated_index = context.context_text.index("## File: src/generated/model.py")
+    app_index = context.context_text.index("## File: src/app.py")
+    auth_index = context.context_text.index("## File: src/auth/login.py")
+    assert guide_index < generated_index < app_index < auth_index
+
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
+    body = render_summary(plan, context.head_sha, analysis, [], files=context.files)
+
+    assert "**Verdict: OK** | **Findings: 0** | **Commit:** `abc123`" in body
+    assert "**Coverage:" not in body
+    assert "#### File coverage" not in body

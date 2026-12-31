@@ -28,6 +28,17 @@ class Env(BaseEnv):
     max_file_chars: int = 200_000
     max_diff_chars: int = 1_000_000
     max_findings: int = 100
+    # Large-PR first pass: deterministic prioritization when the diff exceeds
+    # MAX_DIFF_CHARS. Defaults kept in sync with ReviewConfig in the worker
+    # (apps/worker/src/worker/workflows/mistral_review/models.py); the settings
+    # alignment test enforces that the two never drift apart.
+    priority_critical_patterns: str = "auth,crypto,payment,security,token,secret,permission,password,login"
+    priority_generated_patterns: str = (
+        "generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock"
+    )
+    priority_changed_lines_weight: float = 1.0
+    priority_critical_weight: float = 10.0
+    priority_generated_weight: float = 0.2
     github_app_id: Annotated[int | None, WorkspaceSecret()] = None
     github_app_private_key: Annotated[str | None, WorkspaceSecret()] = Field(
         default=None,

@@ -16,6 +16,7 @@ from worker.workflows.mistral_review.review import (
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
+    render_file_coverage,
     render_finding,
     render_prompt,
     render_status_comment,
@@ -340,3 +341,73 @@ def test_summary_inconclusive_is_not_presented_as_ok():
     assert "**Verdict: INCONCLUSIVE** | **Findings: 0**" in body
     assert "**Verdict: OK**" not in body
     assert "No major issues found" not in body
+
+
+def test_file_coverage_is_empty_when_every_file_was_reviewed():
+    config = ReviewConfig()
+    files = [changed_file(), changed_file(path="src/other.py")]
+
+    assert render_file_coverage(files, config) == []
+
+
+def test_file_coverage_lists_skipped_files_with_reasons():
+    config = ReviewConfig(max_diff_chars=4_000)
+    files = [
+        changed_file(path="src/auth/login.py"),
+        changed_file(path="src/app.py", context_included=False, skip_reason="over context budget"),
+        changed_file(path="src/generated/model.py", context_included=False, skip_reason="over context budget"),
+    ]
+
+    lines = render_file_coverage(files, config)
+
+    assert lines == [
+        "**File coverage: 1 of 3 files reviewed, 2 skipped.** The diff exceeded the 4000-char "
+        "context budget; files entered the budget in priority order, highest priority first.",
+        "",
+        "| File | Status | Reason |",
+        "| --- | --- | --- |",
+        "| `src/auth/login.py` | reviewed | critical path |",
+        "| `src/app.py` | skipped | over context budget |",
+        "| `src/generated/model.py` | skipped | generated/vendored path; over context budget |",
+    ]
+
+
+def test_file_coverage_falls_back_to_a_generic_reason_and_escapes_pipes():
+    config = ReviewConfig(max_diff_chars=4_000)
+    files = [
+        changed_file(path="src/weird|name.py", context_included=False),
+    ]
+
+    lines = render_file_coverage(files, config)
+
+    assert lines[-1] == "| `src/weird\\|name.py` | skipped | not included in the model context |"
+
+
+def test_file_coverage_caps_the_table_at_fifty_rows():
+    config = ReviewConfig(max_diff_chars=4_000)
+    files = [changed_file(path=f"src/file-{index}.py") for index in range(60)]
+    files[0] = changed_file(path="src/file-0.py", context_included=False, skip_reason="over context budget")
+
+    lines = render_file_coverage(files, config)
+
+    rows = [line for line in lines if line.startswith("| `")]
+    assert len(rows) == 50
+    assert lines[-1] == "_10 additional files not listed._"
+
+
+def test_summary_shows_coverage_on_the_verdict_line_only_when_files_were_skipped():
+    plan = status_plan()
+    reviewed = [changed_file()]
+    skipped = [changed_file(context_included=False, skip_reason="over context budget")]
+    result = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
+
+    full_body = render_summary(plan, STATUS_SHA, result, [], files=reviewed)
+    partial_body = render_summary(plan, STATUS_SHA, result, [], files=reviewed + skipped)
+
+    assert "**Coverage:" not in full_body
+    assert "#### File coverage" not in full_body
+    assert (
+        "**Verdict: OK** | **Findings: 0** | **Commit:** `a36b3f6c13` | **Coverage: 1/2 files reviewed**"
+        in partial_body
+    )
+    assert "#### File coverage" in partial_body

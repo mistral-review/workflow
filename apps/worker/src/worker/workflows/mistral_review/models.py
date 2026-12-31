@@ -8,6 +8,14 @@ ReviewSeverity = Literal["critical", "high", "medium", "low"]
 ReviewReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 ReviewStatus = Literal["starting", "running", "completed", "failed"]
 
+# Default path substrings (case-insensitive) for the large-PR prioritization
+# heuristic. Kept in sync with packages/py/env/src/env/review.py; the settings
+# alignment test enforces that the two defaults never drift apart.
+DEFAULT_PRIORITY_CRITICAL_PATTERNS = "auth,crypto,payment,security,token,secret,permission,password,login"
+DEFAULT_PRIORITY_GENERATED_PATTERNS = (
+    "generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock"
+)
+
 
 class ReviewModel(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -35,6 +43,15 @@ class ReviewConfig(ReviewModel):
     max_file_chars: int = Field(default=200_000, ge=1_000, le=200_000)
     max_diff_chars: int = Field(default=1_000_000, ge=4_000, le=1_000_000)
     max_findings: int = Field(default=100, ge=1, le=100)
+    # Large-PR first pass: when the diff exceeds max_diff_chars, file sections
+    # enter the budget in deterministic priority order (see prioritize.py)
+    # instead of GitHub API order. Patterns are CSVs of literal case-insensitive
+    # path substrings; weights scale the changed-line count per file class.
+    priority_critical_patterns: str = Field(default=DEFAULT_PRIORITY_CRITICAL_PATTERNS, max_length=2_000)
+    priority_generated_patterns: str = Field(default=DEFAULT_PRIORITY_GENERATED_PATTERNS, max_length=2_000)
+    priority_changed_lines_weight: float = Field(default=1.0, ge=0.0, le=1_000.0)
+    priority_critical_weight: float = Field(default=10.0, ge=0.0, le=1_000.0)
+    priority_generated_weight: float = Field(default=0.2, ge=0.0, le=1_000.0)
     github_app_id: int | None = Field(default=None, gt=0)
     github_api_base: str = Field(default="https://api.github.com", min_length=1, max_length=2_048)
     github_app_bot_login: str = Field(default="mistral-review[bot]", min_length=1, max_length=200)
@@ -90,6 +107,7 @@ class ChangedFile(ReviewModel):
     patch_available: bool = False
     context_included: bool = False
     content_included: bool = False
+    skip_reason: str = Field(default="", max_length=500)
 
 
 class ReviewContext(ReviewModel):

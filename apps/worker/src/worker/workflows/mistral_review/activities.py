@@ -28,6 +28,7 @@ from .models import (
     ReviewStatusInput,
     ReviewStatusState,
 )
+from .prioritize import SKIP_REASON_BUDGET, fit_within_budget, prioritize_files
 from .review import (
     finding_location_error,
     finding_marker,
@@ -74,6 +75,11 @@ def _config_from_env(env: Any) -> ReviewConfig:
             max_file_chars=env.max_file_chars,
             max_diff_chars=env.max_diff_chars,
             max_findings=env.max_findings,
+            priority_critical_patterns=env.priority_critical_patterns,
+            priority_generated_patterns=env.priority_generated_patterns,
+            priority_changed_lines_weight=env.priority_changed_lines_weight,
+            priority_critical_weight=env.priority_critical_weight,
+            priority_generated_weight=env.priority_generated_weight,
             github_app_id=env.github_app_id,
             github_api_base=env.github_api_base,
             github_app_bot_login=env.github_app_bot_login,
@@ -353,7 +359,12 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             f"{agents_text or '(not present or unreadable)'}"
         )
 
-        rendered: dict[str, ChangedFile] = {}
+        # Build every file section up front so the budget is enforced
+        # deterministically. When the whole diff fits, files keep their GitHub
+        # API order and the context is byte-identical to the single-pass
+        # behavior. When it does not fit, the highest-priority files enter the
+        # budget first and every skipped file gets an explicit reason.
+        sections: dict[str, str] = {}
         for file in files:
             patch = patches.get(file.path, "")
             content = contents.get(file.path, "")
@@ -366,21 +377,36 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             ]
             if file.path in contents:
                 section_parts.extend(["", "### Current file content at head SHA", content])
-            if not add_section("\n".join(section_parts)):
-                break
-            rendered[file.path] = file.model_copy(
+            sections[file.path] = "\n".join(section_parts)
+
+        sizes = {path: len(section) for path, section in sections.items()}
+        remaining = config.max_diff_chars - total
+        ordered = files if sum(sizes.values()) <= remaining else prioritize_files(files, config)
+        included, skipped = fit_within_budget(ordered, sizes, remaining)
+
+        outcomes: dict[str, ChangedFile] = {}
+        for file in included:
+            add_section(sections[file.path])
+            outcomes[file.path] = file.model_copy(
                 update={
                     "context_included": True,
                     "content_included": file.path in contents,
                 }
             )
+        for file in skipped:
+            outcomes[file.path] = file.model_copy(update={"skip_reason": SKIP_REASON_BUDGET})
 
-        if truncated:
+        if skipped:
+            coverage.append(
+                f"Total context budget reached; {len(skipped)} of {len(files)} file sections were omitted; "
+                "the highest-priority files were reviewed first."
+            )
+        elif truncated:
             coverage.append("Total context budget reached; remaining file sections were omitted.")
         if coverage:
             add_section("Coverage limits:\n" + "\n".join(f"- {item}" for item in coverage[:50]))
 
-        final_files = [rendered.get(file.path, file) for file in files]
+        final_files = [outcomes.get(file.path, file) for file in files]
         return ReviewContext(
             title=title[:1_000],
             author=author[:200],
@@ -724,7 +750,7 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 result.inline_created += 1
 
         if config.post_summary:
-            body = render_summary(plan, input.head_sha, analysis, result.notes)
+            body = render_summary(plan, input.head_sha, analysis, result.notes, files=input.files)
             marker = summary_marker(target.mode)
             existing = await _list_comments(
                 session,

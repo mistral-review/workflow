@@ -331,8 +331,13 @@ These names are **preserved** from the runtime and must not be renamed:
 | `MAX_CHANGED_FILES` | `300` | Max files collected from the diff |
 | `MAX_CONTEXT_FILES` | `100` | Max files whose content is fetched |
 | `MAX_FILE_CHARS` | `200000` | Max chars per file content |
-| `MAX_DIFF_CHARS` | `1000000` | Max total context chars |
+| `MAX_DIFF_CHARS` | `1000000` | Max total context chars (the per-review context budget) |
 | `MAX_FINDINGS` | `100` | Max findings published |
+| `PRIORITY_CRITICAL_PATTERNS` | `auth,crypto,payment,security,token,secret,permission,password,login` | CSV of path substrings marking critical files (large-PR prioritization) |
+| `PRIORITY_GENERATED_PATTERNS` | `generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock` | CSV of path substrings marking generated/vendored files (large-PR prioritization) |
+| `PRIORITY_CHANGED_LINES_WEIGHT` | `1.0` | Weight applied to the changed-line count (large-PR prioritization) |
+| `PRIORITY_CRITICAL_WEIGHT` | `10.0` | Multiplier applied to critical files (large-PR prioritization) |
+| `PRIORITY_GENERATED_WEIGHT` | `0.2` | Multiplier applied to generated/vendored files (large-PR prioritization) |
 | `GITHUB_APP_ID` | (required) | GitHub App numeric ID (workspace secret) |
 | `GITHUB_APP_PRIVATE_KEY` | (required) | PEM content (workspace secret) |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | `(unset)` | Local PEM file path (alternative) |
@@ -358,3 +363,39 @@ These names are **preserved** from the runtime and must not be renamed:
   always ignored, regardless of configuration.
 - **The webhook secret is never bound to the worker.** It is used only by
   GitHub and the Mistral webhook for signature verification.
+
+### Large pull requests: prioritized first pass
+
+When a pull request diff exceeds the `MAX_DIFF_CHARS` context budget, the
+worker does not truncate silently at the first oversized file. Instead it runs
+a deterministic first pass:
+
+- **Budget.** `MAX_DIFF_CHARS` is the per-review context budget, in
+  characters, covering the PR metadata headers and every file section
+  (diff patch plus fetched content). It stays configurable within its
+  validated range (`4000`–`1000000`).
+- **Prioritization.** File sections enter the budget in priority order
+  instead of GitHub API order. The score is deterministic and cheap — no
+  model call: `score = (additions + deletions) * PRIORITY_CHANGED_LINES_WEIGHT`,
+  multiplied by `PRIORITY_CRITICAL_WEIGHT` when the path matches a
+  `PRIORITY_CRITICAL_PATTERNS` substring, or by `PRIORITY_GENERATED_WEIGHT`
+  when it matches a `PRIORITY_GENERATED_PATTERNS` substring. Patterns are
+  literal case-insensitive substrings matched against the file path;
+  generated/vendored classification wins when both match. Ties break by path
+  ascending, so the order is stable across runs and independent of the API
+  order.
+- **Greedy fill.** Files are tried in priority order; a file whose section
+  does not fit the remaining budget is skipped and the next file is tried, so
+  one oversized file cannot block smaller ones. Every skipped file is
+  recorded with the reason `over context budget`.
+- **Coverage report.** The published summary states the coverage on the
+  verdict line (`Coverage: X/Y files reviewed`) and lists every collected
+  file in a *File coverage* table — reviewed or skipped, with the reason for
+  each skip — capped at 50 rows like the other coverage lists. Findings
+  targeting skipped files are rejected by location validation, as before.
+- **Within budget, nothing changes.** When the whole diff fits, file sections
+  keep their GitHub API order and the context is byte-identical to the
+  single-pass behavior; no coverage table is rendered.
+
+Multi-pass chained reviews (covering the whole diff across several
+executions) are deliberately out of scope for this first pass.
