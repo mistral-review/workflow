@@ -74,6 +74,8 @@ ANALYSIS = ReviewAnalysis(
 
 STATUS_CALLS: list[ReviewStatusInput] = []
 FETCH_ERROR: Exception | None = None
+PUBLISH_CALLS = 0
+PUBLISH_FAILURES_REMAINING = 0
 
 
 @workflows.activity(name="mistral_review-filter_event")
@@ -107,6 +109,11 @@ async def fake_analyze(input: AnalyzeReviewInput) -> ReviewAnalysis:
 
 @workflows.activity(name="mistral_review-publish")
 async def fake_publish(input: PublishReviewInput) -> PublicationResult:
+    global PUBLISH_CALLS, PUBLISH_FAILURES_REMAINING  # noqa: PLW0603 - test fixture: failure injection
+    PUBLISH_CALLS += 1
+    if PUBLISH_FAILURES_REMAINING > 0:
+        PUBLISH_FAILURES_REMAINING -= 1
+        raise workflows.WorkflowError("github_http_503", non_retryable=False)
     return PublicationResult(inline_created=1, summary_status="created")
 
 
@@ -200,3 +207,97 @@ async def test_workflow_marks_failed_status_when_fetch_fails(temporal_env):
 
     assert [call.status for call in STATUS_CALLS] == ["starting", "failed"]
     assert STATUS_CALLS[-1].error == "Review step failed: fetching context"
+
+
+async def test_workflow_retries_retryable_publication_failures(temporal_env):
+    """R2: retryable publication errors reach the activity retry policy."""
+    global FETCH_ERROR, PUBLISH_CALLS, PUBLISH_FAILURES_REMAINING  # noqa: PLW0603 - test fixture state
+    STATUS_CALLS.clear()
+    FETCH_ERROR = None
+    PUBLISH_CALLS = 0
+    PUBLISH_FAILURES_REMAINING = 2  # fail twice retryably, succeed on the third attempt
+    rate_limit = get_rate_limit(real_activities.fetch_review_context)
+    assert rate_limit is not None
+    rate_queue = f"test-task-queue-{rate_limit.task_queue_suffix}"
+    fakes = [fake_filter, fake_fetch, fake_status, fake_analyze, fake_publish]
+
+    try:
+        async with create_test_worker(
+            temporal_env,
+            workflows=[MistralReviewWorkflow],
+            activities=fakes,
+        ):
+            async with Worker(
+                temporal_env.client,
+                task_queue=rate_queue,
+                workflows=[],
+                activities=[fake_fetch, fake_status, fake_publish],
+            ):
+                handle = await temporal_env.client.start_workflow(
+                    "mistral-review",
+                    {
+                        "method": "POST",
+                        "headers": {
+                            "x-github-event": "custom",
+                            "x-github-delivery": "delivery-1",
+                        },
+                        "body": {"action": "created"},
+                    },
+                    id="test-mistral-review-publish-retry",
+                    task_queue="test-task-queue",
+                    execution_timeout=timedelta(seconds=60),
+                )
+                result = await asyncio.wait_for(handle.result(), timeout=60)
+    finally:
+        PUBLISH_FAILURES_REMAINING = 0
+
+    assert result["status"] == "completed"
+    assert PUBLISH_CALLS == 3  # the activity retry policy was invoked twice
+    assert [call.status for call in STATUS_CALLS] == ["starting", "running", "completed"]
+
+
+async def test_workflow_never_completes_without_a_published_main_report(temporal_env):
+    """R2: a persistently failing main publication fails the workflow; it never completes."""
+    global FETCH_ERROR, PUBLISH_CALLS, PUBLISH_FAILURES_REMAINING  # noqa: PLW0603 - test fixture state
+    STATUS_CALLS.clear()
+    FETCH_ERROR = None
+    PUBLISH_CALLS = 0
+    PUBLISH_FAILURES_REMAINING = 100  # every attempt fails retryably
+    rate_limit = get_rate_limit(real_activities.fetch_review_context)
+    assert rate_limit is not None
+    rate_queue = f"test-task-queue-{rate_limit.task_queue_suffix}"
+    fakes = [fake_filter, fake_fetch, fake_status, fake_analyze, fake_publish]
+
+    try:
+        async with create_test_worker(
+            temporal_env,
+            workflows=[MistralReviewWorkflow],
+            activities=fakes,
+        ):
+            async with Worker(
+                temporal_env.client,
+                task_queue=rate_queue,
+                workflows=[],
+                activities=[fake_fetch, fake_status, fake_publish],
+            ):
+                handle = await temporal_env.client.start_workflow(
+                    "mistral-review",
+                    {
+                        "method": "POST",
+                        "headers": {
+                            "x-github-event": "custom",
+                            "x-github-delivery": "delivery-1",
+                        },
+                        "body": {"action": "created"},
+                    },
+                    id="test-mistral-review-publish-always-fails",
+                    task_queue="test-task-queue",
+                    execution_timeout=timedelta(seconds=60),
+                )
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(handle.result(), timeout=60)
+    finally:
+        PUBLISH_FAILURES_REMAINING = 0
+
+    assert PUBLISH_CALLS == 3  # retry policy exhausted at retry_policy_max_attempts=3
+    assert [call.status for call in STATUS_CALLS] == ["starting", "running", "failed"]

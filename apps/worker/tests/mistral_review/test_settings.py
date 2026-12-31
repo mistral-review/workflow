@@ -71,3 +71,43 @@ def test_env_and_model_defaults_are_aligned():
 
     for field_name in ReviewConfig.model_fields:
         assert getattr(from_env, field_name) == getattr(defaults, field_name), field_name
+
+
+def test_priority_defaults_are_deterministic_heuristic_weights():
+    values = {name: field.default for name, field in Env.model_fields.items()}
+    from_env = activities._config_from_env(SimpleNamespace(**values))
+    defaults = ReviewConfig()
+    expected = {
+        "priority_critical_patterns": "auth,crypto,payment,security,token,secret,permission,password,login",
+        "priority_generated_patterns": (
+            "generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock"
+        ),
+        "priority_changed_lines_weight": 1.0,
+        "priority_critical_weight": 10.0,
+        "priority_generated_weight": 0.2,
+    }
+
+    for name, value in expected.items():
+        assert getattr(from_env, name) == value, name
+        assert getattr(defaults, name) == value, name
+
+
+def test_priority_settings_propagate_from_env():
+    values = {name: field.default for name, field in Env.model_fields.items()}
+    values.update(
+        {
+            "priority_critical_patterns": "billing",
+            "priority_generated_patterns": "fixtures",
+            "priority_changed_lines_weight": 2.0,
+            "priority_critical_weight": 3.0,
+            "priority_generated_weight": 0.5,
+        }
+    )
+
+    config = activities._config_from_env(SimpleNamespace(**values))
+
+    assert config.priority_critical_patterns == "billing"
+    assert config.priority_generated_patterns == "fixtures"
+    assert config.priority_changed_lines_weight == 2.0
+    assert config.priority_critical_weight == 3.0
+    assert config.priority_generated_weight == 0.5

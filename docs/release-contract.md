@@ -331,8 +331,13 @@ These names are **preserved** from the runtime and must not be renamed:
 | `MAX_CHANGED_FILES` | `300` | Max files collected from the diff |
 | `MAX_CONTEXT_FILES` | `100` | Max files whose content is fetched |
 | `MAX_FILE_CHARS` | `200000` | Max chars per file content |
-| `MAX_DIFF_CHARS` | `1000000` | Max total context chars |
+| `MAX_DIFF_CHARS` | `1000000` | Max total context chars, separators included (the per-review context budget) |
 | `MAX_FINDINGS` | `100` | Max findings published |
+| `PRIORITY_CRITICAL_PATTERNS` | `auth,crypto,payment,security,token,secret,permission,password,login` | CSV of path substrings marking critical files (large-PR prioritization) |
+| `PRIORITY_GENERATED_PATTERNS` | `generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock` | CSV of path substrings marking generated/vendored files (large-PR prioritization) |
+| `PRIORITY_CHANGED_LINES_WEIGHT` | `1.0` | Weight applied to the changed-line count (large-PR prioritization) |
+| `PRIORITY_CRITICAL_WEIGHT` | `10.0` | Multiplier applied to critical files (large-PR prioritization) |
+| `PRIORITY_GENERATED_WEIGHT` | `0.2` | Multiplier applied to generated/vendored files (large-PR prioritization) |
 | `GITHUB_APP_ID` | (required) | GitHub App numeric ID (workspace secret) |
 | `GITHUB_APP_PRIVATE_KEY` | (required) | PEM content (workspace secret) |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | `(unset)` | Local PEM file path (alternative) |
@@ -358,3 +363,159 @@ These names are **preserved** from the runtime and must not be renamed:
   always ignored, regardless of configuration.
 - **The webhook secret is never bound to the worker.** It is used only by
   GitHub and the Mistral webhook for signature verification.
+
+### Large pull requests: prioritized first pass
+
+When a pull request diff exceeds the `MAX_DIFF_CHARS` context budget, the
+worker does not truncate silently at the first oversized file. Instead it runs
+a deterministic first pass:
+
+- **Budget.** `MAX_DIFF_CHARS` is the per-review context budget, in
+  characters, covering the PR metadata headers and every file section
+  (diff patch plus fetched content). The `\n\n` separators between context
+  parts are charged too, so the produced `context_text` never exceeds the
+  budget — verified by an exact-accounting test. It stays configurable
+  within its validated range (`4000`–`1000000`).
+- **Prioritization.** File sections enter the budget in priority order
+  instead of GitHub API order. The score is deterministic and cheap — no
+  model call: `score = (additions + deletions) * PRIORITY_CHANGED_LINES_WEIGHT`,
+  multiplied by `PRIORITY_CRITICAL_WEIGHT` when the path matches a
+  `PRIORITY_CRITICAL_PATTERNS` substring, or by `PRIORITY_GENERATED_WEIGHT`
+  when it matches a `PRIORITY_GENERATED_PATTERNS` substring. Patterns are
+  literal case-insensitive substrings matched against the file path;
+  generated/vendored classification wins when both match. Ties break by path
+  ascending, so the order is stable across runs and independent of the API
+  order.
+- **Greedy fill with patch-only fallback.** Files are tried in priority
+  order; each is tried with its full section (patch plus content) and then
+  with the diff patch alone, so a file whose content does not fit is still
+  reviewed from its patch. A file that fits neither is skipped with the
+  reason `over context budget`, and the next file is tried — one oversized
+  file cannot block smaller ones.
+- **No-material exclusion.** Reviewable material is determined from actual
+  content, never key presence: a patch counts only when it carries real
+  change lines (`+`/`-`), and content counts only when the decoded text is
+  non-whitespace. A file with neither is not rendered and never counted as
+  reviewed; it is published with an accurate reason — `no diff patch;
+  content is empty`, `no diff patch; content unreadable` (fetch/decode
+  failure, invalid Base64, binary) or `no diff patch; content not
+  collected` (beyond `MAX_CONTEXT_FILES`). A valid patch keeps a file
+  reviewable even when its current content is empty (for example a deleted
+  file).
+- **Inconclusive when nothing was reviewable.** If no changed file with
+  reviewable material (diff patch or current content) reached the model
+  context, validation forces the verdict to `inconclusive` with an explicit
+  note — an OK verdict is never published on an empty review.
+- **Coverage report.** The published summary states the coverage on the
+  verdict line (`Coverage: X/Y files reviewed`) and lists **every** collected
+  file — skipped files first, each with its reason, then reviewed files
+  (with their priority class and a `patch only` mark when the content did
+  not fit). Full paths are never truncated, so same-prefix paths stay
+  distinguishable, and no row cap hides exclusions. Findings targeting
+  skipped files are rejected by location validation, as before.
+- **Comment size enforcement and split publication.** Every comment body is
+  kept at or below 64,000 UTF-8 bytes — a safety margin under GitHub's
+  65,536-character IssueComment limit — with a hard guard at that boundary
+  that fails loudly rather than truncating. When the summary exceeds the safe
+  budget it is split into deterministically packed part comments; each part
+  carries an idempotency marker with the review identity (mode), a revision
+  identity, its part index and the total part count
+  (`<!-- mistral-review-summary-part:v1 {"mode":...,"revision":...,"part":N,"parts":M} -->`),
+  and the canonical main also carries the classic summary marker. Every part
+  heading states the commit SHA, so parts of different revisions are visually
+  distinguishable. Single-part (within-budget) reports keep the standard
+  comment body byte-identical.
+- **Immutable canonical-report publication.** Secondary parts are IMMUTABLE:
+  each part body deterministically carries the revision identity (a hash of
+  mode + commit SHA + report content), its index, the total part count and the
+  commit SHA, and is posted at most once — a fresh read reuses the smallest bot
+  comment ID whose body exactly matches the expected content, and no part that
+  may be referenced is ever edited or deleted. The canonical main comment is
+  the smallest bot comment ID carrying the classic marker for the mode; updates
+  go ONLY to that ID, written LAST with verdict, coverage, revision and the
+  exact IDs/links of the selected parts (`- [Part i/N](#issuecomment-<id>)`),
+  so readers follow only the main links to obtain one complete same-revision
+  report. Noncanonical mains (from concurrent initial creations) are retained
+  untouched as history — never deleted, never updated. Historical parts remain
+  visibly revision-scoped via their markers and SHA headings. The main body is
+  composed by PURE CONCATENATION around the generated split-report envelope's
+  link-injection point (`main_head + links + main_tail`): the render splits the
+  fully generated envelope prefix at its single link marker, so publication
+  never searches or substitutes rendered content — a legitimate PR path or
+  analysis text containing the literal marker (for example
+  `src/{{PART_LINKS}}.py`) is published verbatim, in split and non-split
+  reports alike.
+- **Verification and conflict semantics.** A fresh read before commit verifies
+  the existence and exact content of every selected part. A post-commit fresh
+  read verifies main and its references: if another complete revision now owns
+  main, or any reference is mixed/incomplete, publication fails with an
+  explicit retryable `publication_conflict` — never a silent success. Because
+  parts are immutable and main is written last with verified links, the visible
+  report is always complete for exactly one revision, even when a publisher is
+  suspended between its final read and the main PATCH. Duplicate mains from
+  concurrent initial creations converge on the canonical smallest ID (including
+  a worker crash immediately after POST); duplicate parts may physically remain
+  but only the smallest matching ID is ever referenced.
+- **Ambiguous-write resolution.** A failed write whose outcome is unknown
+  (invalid JSON response, transient HTTP status, timeout/disconnect) is
+  resolved by re-reading remote state BEFORE concluding: applied -> continue
+  with an explicit note; not confirmed -> explicit retryable conflict;
+  read failure or indeterminate state -> preserve everything and propagate an
+  explicit error, never a silent success.
+- **Retention threshold: predictive preflight reserving new writes (no
+  destructive cleanup).** There is no automatic deletion of any comment. The
+  limit is a PREDICTIVE preflight, not a transactional reservation: before any
+  write belonging to an operation, the worker counts all retained review
+  comments (bot-authored issue comments: canonical and history mains,
+  immutable parts, status comments) and computes `required_new` — the new issue
+  comments that operation requires (missing immutable parts + a possible main
+  creation; zero for identical republications and in-place main updates) — and
+  refuses when `retained + required_new > MAX_RETAINED_REVIEW_COMMENTS = 2000`.
+  The check runs EARLY, before any write of the publish operation (including
+  inline findings), so a refused operation leaves no partial inline/status/
+  summary writes; the summary render is fixed before the preflight so
+  `required_new` is exact (inline outcomes no longer alter the rendered
+  report — inline-422 notes remain in `PublicationResult.notes`). It is
+  rechecked on a fresh read immediately before the summary writes, and a
+  separate preflight gates NEW status-comment creation (updates to an existing
+  status comment create nothing and stay allowed). Operations requiring zero
+  new comments remain allowed AT the limit (2,000); above it, everything stops
+  pending manual cleanup. Concurrent publishers can still exceed the limit
+  between the check and the writes — the limit is predictive, not
+  transactional. Justification for 2,000: each delivery retains ~1 status
+  comment and each distinct revision retains up to `MAX_SUMMARY_PARTS`
+  (64) immutable parts plus at most one history main, so 2,000 retained review
+  comments represent hundreds of typical revisions while keeping the review
+  footprint comfortably below (5x headroom under) the existing 10,000-comment
+  pagination ceiling; the 100-page listing cap remains the absolute safety net
+  for total comments. At saturation, publication stops explicitly with a
+  non-retryable error carrying manual-cleanup guidance, and the existing
+  coherent report is preserved. The part count is also capped at
+  `MAX_SUMMARY_PARTS = 64` (the canonical main embeds one link per part);
+  exceeding it stops publication explicitly before any write.
+- **Final byte budgeting.** All final metadata — revision markers, part-link
+  reserve, headings, separators, verdict/coverage and the notice reserve — is
+  reserved BEFORE splitting, with part shells measured exactly at worst-case
+  digit widths. Every final POST/PATCH body is guaranteed <= 64,000 UTF-8 bytes
+  with a hard guard at that boundary (a previous flat allowance let a
+  64,000-byte render grow to 64,073 once metadata was added).
+
+- **Retryable publication failures propagate.** A retryable GitHub error
+  (for example HTTP 503) on any summary part, and any failure of the main
+  comment (retryable or not), propagates out of the publish activity so the
+  declared activity retry policy (`retry_policy_max_attempts=3`) retries it;
+  a workflow whose main report was never published fails instead of
+  completing. Only a nonretryable failure of a secondary part (2..N) is
+  absorbed: the main comment is then committed with an explicit
+  incomplete-publication notice and the result records
+  `summary_status="partial"` until a retry completes the report. Full paths
+  plus every skip reason remain identifiable across the parts.
+- **Within budget, nothing changes for reviewable files.** When the whole
+  diff fits, file sections keep their GitHub API order and the context is
+  byte-identical to the single-pass behavior (golden-tested); no coverage
+  report is rendered when nothing was skipped. The one intentional
+  difference: files without reviewable material are excluded as described
+  above, in any budget mode.
+
+Multi-pass chained reviews (covering the whole diff across several
+executions) are deliberately out of scope for this first pass.
