@@ -16,6 +16,13 @@
       "sha256": "7f0e1a49ace0aa84b8ed6693d3577604fa05e531e4f5c480b30fee6409a38039"
     },
     {
+      "name": "valid-general-tabs",
+      "mode": "general",
+      "content": "# Custom\nGo:\n\tfmt.Println(\"ok\")\nMake:\n\t@echo ok\n",
+      "valid": true,
+      "sha256": "902063e5510ae9f6d0061c98aab8d3c5307fd19b0c001040ed07f88ff0beafeb"
+    },
+    {
       "name": "empty",
       "mode": "general",
       "content": " \n",

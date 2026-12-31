@@ -109,7 +109,8 @@ re-checks them at read time:
 - CRLF and CR line endings are normalized to LF before validation, rendering,
   and hashing;
 - normalized content is limited by the manifest's `maxChars` (100000 in this
-  release), and NUL/other control characters are rejected with line and column
+  release); tabs are allowed for indented code examples, while NUL and other
+  control characters except tab and newline are rejected with line and column
   information;
 - identifier-style placeholders must be exactly `{{REVIEW_MODE}}` or
   `{{BOT_NAME}}`. Lowercase names, unknown names, and spaced forms such as

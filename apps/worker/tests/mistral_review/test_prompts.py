@@ -39,6 +39,7 @@ from worker.workflows.mistral_review.review import render_prompt
 REPO_ROOT = Path(__file__).resolve().parents[4]
 MANIFEST_BYTES = (REPO_ROOT / "prompts/manifest.json").read_bytes()
 VALUES = {"REVIEW_MODE": "general", "BOT_NAME": "mistral-review"}
+TABBED_TEMPLATE = '# Custom\nGo:\n\tfmt.Println("ok")\nMake:\n\t@echo ok\n'
 
 
 def make_root(tmp_path: Path) -> Path:
@@ -192,6 +193,29 @@ def test_crlf_is_normalized_before_hashing_and_rendering(tmp_path: Path) -> None
     assert selection.template == "# Custom\nMode {{REVIEW_MODE}}\n"
     assert selection.sha256 == hashlib.sha256(selection.template.encode("utf-8")).hexdigest()
     assert "\r" not in assemble_prompt(selection, VALUES, render_prompt)
+
+
+def test_tabs_are_allowed_in_override(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    write_override(root, "general", TABBED_TEMPLATE)
+
+    selection = select_prompt(root, "general")
+
+    assert selection.origin == "override"
+    assert selection.template == TABBED_TEMPLATE
+    assert "\tfmt.Println" in assemble_prompt(selection, VALUES, render_prompt)
+
+
+def test_tabs_are_allowed_in_explicit_prompt_path(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    path = root / "prompts/alternate.md"
+    path.write_text(TABBED_TEMPLATE, encoding="utf-8")
+
+    selection = select_prompt(root, "general", "prompts/alternate.md")
+
+    assert selection.origin == "explicit"
+    assert selection.template == TABBED_TEMPLATE
+    assert "\t@echo ok" in assemble_prompt(selection, VALUES, render_prompt)
 
 
 def test_non_identifier_braces_remain_literal(tmp_path: Path) -> None:

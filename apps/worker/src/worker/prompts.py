@@ -266,7 +266,7 @@ def validate_template_bytes(
             line += 1
             column = 1
             continue
-        if unicodedata.category(char) == "Cc":
+        if char != "\t" and unicodedata.category(char) == "Cc":
             raise _fail(path, "contains a forbidden control character", line, column)
         column += 1
 
