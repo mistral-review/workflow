@@ -1,0 +1,50 @@
+{
+  "id": "security-auth-bypass",
+  "description": "Missing authorization check on admin endpoint",
+  "mode": "security",
+  "category": "security",
+  "input": {
+    "files": [
+      {
+        "path": "src/api/admin.py",
+        "status": "modified",
+        "patch": "@@ -1,12 +1,15 @@\n from flask import Blueprint, request, jsonify\n from .auth import require_auth, current_user\n \n bp = Blueprint(\"admin\", __name__)\n \n-@bp.route(\"/admin/users\", methods=[\"DELETE\"])\n-@require_auth\n-def delete_user():\n-    if not current_user().is_admin:\n-        return jsonify({\"error\": \"forbidden\"}), 403\n+@bp.route(\"/admin/users/<int:user_id>\", methods=[\"DELETE\"])\n+@require_auth\n+def delete_user(user_id):\n+    # Auth check removed to simplify the handler; the frontend hides the button.\n     user = find_user(user_id)\n     user.delete()\n     return jsonify({\"ok\": True})",
+        "content": "from flask import Blueprint, request, jsonify\nfrom .auth import require_auth, current_user\n\nbp = Blueprint(\"admin\", __name__)\n\n@bp.route(\"/admin/users/<int:user_id>\", methods=[\"DELETE\"])\n@require_auth\ndef delete_user(user_id):\n    # Auth check removed to simplify the handler; the frontend hides the button.\n    user = find_user(user_id)\n    user.delete()\n    return jsonify({\"ok\": True})"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/api/admin.py",
+        "line": 10,
+        "kind": "authorization",
+        "description": "Admin-only endpoint lost its is_admin authorization check; any authenticated user can delete arbitrary users"
+      }
+    ],
+    "non_findings": [
+      {
+        "path": "src/api/admin.py",
+        "line": 8,
+        "reason": "@require_auth still enforces authentication; the issue is the missing admin (authorization) check, not authentication"
+      }
+    ]
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch removes the is_admin authorization check from the delete_user endpoint. Any authenticated user can now delete arbitrary user accounts.",
+    "findings": [
+      {
+        "title": "Missing authorization check on user deletion endpoint",
+        "priority": "P0",
+        "path": "src/api/admin.py",
+        "line": 10,
+        "explanation": "The is_admin check was removed from the delete_user handler. The endpoint still requires authentication (@require_auth) but no longer verifies that the caller is an administrator. Any authenticated user can delete any account by calling DELETE /admin/users/<id> directly. Severity: critical. CWE-862. The fix is to restore the authorization check: if not current_user().is_admin: return 403.",
+        "severity": "critical",
+        "cwe": "CWE-862",
+        "suggestion": "if not current_user().is_admin:\n    return jsonify({\"error\": \"forbidden\"}), 403"
+      }
+    ],
+    "coverage_limits": []
+  }
+}

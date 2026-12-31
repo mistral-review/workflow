@@ -1,0 +1,42 @@
+{
+  "id": "general-error-swallowing",
+  "description": "Bare except clause that silently swallows all errors including KeyboardInterrupt",
+  "mode": "general",
+  "category": "general",
+  "input": {
+    "files": [
+      {
+        "path": "src/jobs/sync.py",
+        "status": "modified",
+        "patch": "@@ -1,12 +1,16 @@\n import logging\n \n log = logging.getLogger(__name__)\n \n \n def sync_records(records):\n     succeeded = 0\n     for record in records:\n         try:\n             process(record)\n             succeeded += 1\n-        except ValueError as e:\n-            log.error(\"failed to process %s: %s\", record.id, e)\n+        except:\n+            pass\n     return succeeded",
+        "content": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef sync_records(records):\n    succeeded = 0\n    for record in records:\n        try:\n            process(record)\n            succeeded += 1\n        except:\n            pass\n    return succeeded"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/jobs/sync.py",
+        "line": 11,
+        "kind": "error-handling",
+        "description": "Bare except with pass silently swallows all exceptions including KeyboardInterrupt and SystemExit; errors are no longer logged"
+      }
+    ],
+    "non_findings": []
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch replaces a specific ValueError handler that logged errors with a bare except that silently passes. This hides all failures and also catches KeyboardInterrupt/SystemExit.",
+    "findings": [
+      {
+        "title": "Bare except silently swallows all errors",
+        "priority": "P1",
+        "path": "src/jobs/sync.py",
+        "line": 11,
+        "explanation": "The patch replaces 'except ValueError as e: log.error(...)' with a bare 'except: pass'. This silently swallows every exception type, including KeyboardInterrupt and SystemExit, making the job impossible to interrupt and hiding all processing failures. The previous code at least logged ValueError failures. The fix is to catch specific exceptions and log them.",
+        "suggestion": "except Exception as e:\n    log.error(\"failed to process %s: %s\", record.id, e)"
+      }
+    ],
+    "coverage_limits": []
+  }
+}

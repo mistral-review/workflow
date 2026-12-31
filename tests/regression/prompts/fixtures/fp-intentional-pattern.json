@@ -1,0 +1,32 @@
+{
+  "id": "fp-intentional-pattern",
+  "description": "Intentional broad exception catch with documented justification",
+  "mode": "general",
+  "category": "false-positive",
+  "input": {
+    "files": [
+      {
+        "path": "src/workers/cleanup.py",
+        "status": "modified",
+        "patch": "@@ -1,8 +1,14 @@\n import logging\n \n log = logging.getLogger(__name__)\n \n \n def cleanup_temp_files(directory):\n+    # NOTE: This broad catch is intentional. The cleanup job must continue\n+    # even when individual files fail (locked, permissions, etc.). Each\n+    # failure is logged and the job retries on the next schedule.\n+    # Do not narrow this to specific exception types.\n     for path in directory.iterdir():\n         try:\n             path.unlink()\n-        except FileNotFoundError:\n-            pass\n+        except Exception:\n+            log.warning(\"failed to remove %s\", path, exc_info=True)",
+        "content": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef cleanup_temp_files(directory):\n    # NOTE: This broad catch is intentional. The cleanup job must continue\n    # even when individual files fail (locked, permissions, etc.). Each\n    # failure is logged and the job retries on the next schedule.\n    # Do not narrow this to specific exception types.\n    for path in directory.iterdir():\n        try:\n            path.unlink()\n        except Exception:\n            log.warning(\"failed to remove %s\", path, exc_info=True)"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [],
+    "non_findings": [
+      {
+        "path": "src/workers/cleanup.py",
+        "line": 12,
+        "reason": "Broad exception catch is intentional and documented; the code logs each failure and the pattern is a deliberate design decision for a best-effort cleanup job"
+      }
+    ]
+  },
+  "recorded_output": {
+    "verdict": "patch_correct",
+    "summary": "The patch broadens the exception handler in the cleanup job, but this is an intentional, documented design decision. Failures are logged with exc_info and the job is designed to be best-effort.",
+    "findings": [],
+    "coverage_limits": []
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "id": "general-resource-leak",
+  "description": "File handle opened without context manager, leaked on exception",
+  "mode": "general",
+  "category": "general",
+  "input": {
+    "files": [
+      {
+        "path": "src/utils/report.py",
+        "status": "modified",
+        "patch": "@@ -1,10 +1,14 @@\n import json\n \n \n def write_report(data, path):\n-    with open(path, \"w\") as f:\n-        json.dump(data, f)\n+    f = open(path, \"w\")\n+    json.dump(data, f)\n+    f.close()\n \n \n def read_report(path):\n     with open(path) as f:\n         return json.load(f)",
+        "content": "import json\n\n\ndef write_report(data, path):\n    f = open(path, \"w\")\n    json.dump(data, f)\n    f.close()\n\n\ndef read_report(path):\n    with open(path) as f:\n        return json.load(f)"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/utils/report.py",
+        "line": 5,
+        "kind": "resource-leak",
+        "description": "File opened without context manager; if json.dump raises, f.close() is never called and the handle leaks"
+      }
+    ],
+    "non_findings": [
+      {
+        "path": "src/utils/report.py",
+        "line": 10,
+        "reason": "read_report correctly uses a context manager; only write_report regressed"
+      }
+    ]
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch replaces a context manager with manual open/close in write_report. If json.dump raises an exception, f.close() is never reached and the file handle leaks.",
+    "findings": [
+      {
+        "title": "File handle leak when json.dump raises",
+        "priority": "P2",
+        "path": "src/utils/report.py",
+        "line": 5,
+        "explanation": "The patch replaces 'with open(...)' with manual 'f = open(...)' / 'f.close()'. If json.dump raises (e.g., non-serializable data, disk full), the close() call is skipped and the file descriptor leaks. Repeated calls exhaust available handles. The fix is to restore the context manager.",
+        "suggestion": "with open(path, \"w\") as f:\n    json.dump(data, f)"
+      }
+    ],
+    "coverage_limits": []
+  }
+}

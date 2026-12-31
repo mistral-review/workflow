@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "prompts": {
+    "review.md": "48d894c33cbf7173",
+    "security.md": "1a9e4c83a52b04c8"
+  },
+  "summary": {
+    "fixtures": 9,
+    "true_positives": 6,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0
+  },
+  "by_category": {
+    "false-positive": {
+      "fixtures": 3,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "general": {
+      "fixtures": 3,
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "security": {
+      "fixtures": 3,
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    }
+  },
+  "fixtures": [
+    {
+      "id": "fp-generated-code",
+      "category": "false-positive",
+      "mode": "general",
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "fp-intentional-pattern",
+      "category": "false-positive",
+      "mode": "general",
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "fp-test-code",
+      "category": "false-positive",
+      "mode": "general",
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-error-swallowing",
+      "category": "general",
+      "mode": "general",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/jobs/sync.py:11 (error-handling): Bare except with pass silently swallows all exceptions including KeyboardInterrupt and SystemExit; errors are no longer logged"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-null-dereference",
+      "category": "general",
+      "mode": "general",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/services/order.py:10 (null-dereference): Removed null check on order before accessing order.items; find_order can return None"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-resource-leak",
+      "category": "general",
+      "mode": "general",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/utils/report.py:5 (resource-leak): File opened without context manager; if json.dump raises, f.close() is never called and the handle leaks"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-auth-bypass",
+      "category": "security",
+      "mode": "security",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/api/admin.py:10 (authorization): Admin-only endpoint lost its is_admin authorization check; any authenticated user can delete arbitrary users"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-hardcoded-secret",
+      "category": "security",
+      "mode": "security",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/services/payment.py:4 (secrets): Live Stripe API key hardcoded in source code instead of read from environment"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-sql-injection",
+      "category": "security",
+      "mode": "security",
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/db/users.py:11 (injection): User-controlled username is interpolated directly into SQL query string, allowing SQL injection"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    }
+  ]
+}
