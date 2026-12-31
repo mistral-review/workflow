@@ -39,6 +39,30 @@ bash tests/regression/prompts/run.sh --replay-dir /tmp/captures
 bash tests/regression/prompts/run.sh --adjudicate /tmp/captures
 ```
 
+## Custom prompt paths
+
+`--general-prompt PATH` and `--security-prompt PATH` select independent trusted
+local templates for harness wiring. Custom recorded scoring is refused because
+the checked-in recordings are synthetic and say nothing about a new prompt.
+`--simulated` is labeled as wiring evidence only and always retains
+`simulated` provenance. Custom replay and baseline writing/comparison require
+replayed measured captures whose normalized prompt SHA256 and input SHA256 match
+the selected template and fixture; simulated custom replay cannot produce a
+score, and a changed template hash blocks the comparison.
+No live capture is needed or authorized for these contract tests.
+
+The shared valid/invalid validation cases are in
+`template-contract-cases.json`; expected normalized template hashes are pinned
+in that file and the fixture digest is pinned in
+`template-contract-cases.sha256`. Run their CLI contract checks with:
+
+```bash
+python3 tests/regression/prompts/test_custom_prompts.py
+```
+
+See [docs/custom-prompts.md](../../../docs/custom-prompts.md) for the worker
+selection rules and the later CLI flow.
+
 ## Scoring contract
 
 ### Structural matching (no lexical heuristics)

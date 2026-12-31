@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "maxChars": 100000,
+  "modes": {
+    "general": {
+      "default": "prompts/review.md",
+      "override": "prompts/custom/review.md",
+      "placeholders": ["REVIEW_MODE", "BOT_NAME"]
+    },
+    "security": {
+      "default": "prompts/security.md",
+      "override": "prompts/custom/security.md",
+      "placeholders": ["REVIEW_MODE", "BOT_NAME"]
+    }
+  }
+}

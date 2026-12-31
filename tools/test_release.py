@@ -37,6 +37,25 @@ MANIFEST_OK = json.dumps(
     }
 )
 
+PROMPT_MANIFEST_OK = json.dumps(
+    {
+        "schemaVersion": 1,
+        "maxChars": 100000,
+        "modes": {
+            "general": {
+                "default": "prompts/review.md",
+                "override": "prompts/custom/review.md",
+                "placeholders": ["REVIEW_MODE", "BOT_NAME"],
+            },
+            "security": {
+                "default": "prompts/security.md",
+                "override": "prompts/custom/security.md",
+                "placeholders": ["REVIEW_MODE", "BOT_NAME"],
+            },
+        },
+    }
+)
+
 MANIFEST_WITH_DEPLOYMENT = json.dumps(
     {
         "schemaVersion": 4,
@@ -92,6 +111,8 @@ def build_source_tree(root: Path, manifest: str = MANIFEST_OK) -> Path:
     (src / "apps/worker/src/worker/__init__.py").write_text("", encoding="utf-8")
     (src / "packages/py/env/src/env/__init__.py").write_text("", encoding="utf-8")
     (src / "prompts/review.md").write_text("# Review\n", encoding="utf-8")
+    (src / "prompts/security.md").write_text("# Security\n", encoding="utf-8")
+    (src / "prompts/manifest.json").write_text(PROMPT_MANIFEST_OK + "\n", encoding="utf-8")
     (src / "deploy/docker/Dockerfile.worker").write_text("FROM scratch\n", encoding="utf-8")
     (src / "tools/uv.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     (src / "docs/guide.md").write_text("# Guide\n", encoding="utf-8")
@@ -258,6 +279,74 @@ class TestManifestValidation(unittest.TestCase):
     def test_invalid_json_is_refused(self) -> None:
         with self.assertRaises(release.ReleaseError):
             release._validate_manifest(b"not json")
+
+
+class TestPromptArchiveContract(unittest.TestCase):
+    def test_custom_source_directory_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = build_source_tree(Path(tmp))
+            custom = src / "prompts/custom/review.md"
+            custom.parent.mkdir()
+            custom.write_text("# Local override\n", encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "prompts/custom"):
+                release.collect_files(src)
+
+    def test_custom_archive_entry_is_refused(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            archive = release.create_archive(src, tmp_path / "dist", "1.2.3")
+            custom_archive = tmp_path / "mistral-review-workflow_9.9.9.tar.gz"
+            with tarfile.open(archive, "r:gz") as source, tarfile.open(custom_archive, "w:gz") as target:
+                for member in source:
+                    data = source.extractfile(member).read()
+                    info = tarfile.TarInfo(member.name)
+                    info.size = len(data)
+                    target.addfile(info, io.BytesIO(data))
+                data = b"# Local override\n"
+                info = tarfile.TarInfo("prompts/custom/review.md")
+                info.size = len(data)
+                target.addfile(info, io.BytesIO(data))
+            with self.assertRaisesRegex(release.ReleaseError, "prompts/custom"):
+                release.verify_archive(custom_archive)
+
+    def test_archive_creation_is_byte_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            first = release.create_archive(src, tmp_path / "a", "1.2.3")
+            second = release.create_archive(src, tmp_path / "b", "1.2.3")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            self.assertEqual(first.read_bytes()[4:8], b"\x00\x00\x00\x00")
+
+    def test_archive_preserves_default_prompt_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            archive = release.create_archive(src, tmp_path / "dist", "1.2.3")
+            with tarfile.open(archive, "r:gz") as tar:
+                for name in ("prompts/review.md", "prompts/security.md", "prompts/manifest.json"):
+                    extracted = tar.extractfile(name)
+                    assert extracted is not None
+                    self.assertEqual(extracted.read(), (src / name).read_bytes())
+
+    def test_invalid_prompt_manifest_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = build_source_tree(Path(tmp))
+            manifest = json.loads(PROMPT_MANIFEST_OK)
+            manifest["schemaVersion"] = 2
+            (src / "prompts/manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "schemaVersion"):
+                release.create_archive(src, Path(tmp) / "dist", "1.2.3")
+
+    def test_default_prompt_files_are_required(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = build_source_tree(Path(tmp))
+            (src / "prompts/security.md").unlink()
+            with self.assertRaisesRegex(release.ReleaseError, "prompts/security.md"):
+                release.collect_files(src)
 
 
 class TestSecretScanning(unittest.TestCase):

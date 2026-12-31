@@ -93,6 +93,7 @@ for f in \
   "packages/py/env/src/env/review.py" \
   "prompts/review.md" \
   "prompts/security.md" \
+  "prompts/manifest.json" \
   "deploy/docker/Dockerfile.worker" \
   "mistral.json" \
   "pyproject.toml" \
@@ -157,6 +158,26 @@ pass "version parameterizable (tested with ${VERSION} and ${ALT_VERSION})"
 echo "== Test 17: packaging script unit tests pass =="
 (cd "$ROOT" && python3 -m unittest tools.test_release 2>&1) || fail "unit tests failed"
 pass "unit tests pass"
+
+echo "== Test 18: archive creation is byte-deterministic =="
+DETERMINISTIC_A="$DIST/deterministic-a"
+DETERMINISTIC_B="$DIST/deterministic-b"
+python3 "$ROOT/tools/release.py" create --source "$ROOT" --version "$VERSION" --out "$DETERMINISTIC_A" >/dev/null
+python3 "$ROOT/tools/release.py" create --source "$ROOT" --version "$VERSION" --out "$DETERMINISTIC_B" >/dev/null
+cmp "$DETERMINISTIC_A/$ARCHIVE_NAME" "$DETERMINISTIC_B/$ARCHIVE_NAME" \
+  || fail "identical source produced different archive bytes"
+pass "archive bytes are deterministic"
+
+echo "== Test 19: deployment-local custom prompts are refused =="
+CUSTOM_SRC="$DIST/custom-source"
+mkdir -p "$CUSTOM_SRC/prompts/custom"
+printf '{"schemaVersion":4,"kind":"app","name":"example","modules":[]}\n' > "$CUSTOM_SRC/mistral.json"
+cp "$ROOT/prompts/review.md" "$ROOT/prompts/security.md" "$ROOT/prompts/manifest.json" "$CUSTOM_SRC/prompts/"
+printf '# Local override\n' > "$CUSTOM_SRC/prompts/custom/review.md"
+if python3 "$ROOT/tools/release.py" create --source "$CUSTOM_SRC" --version "$VERSION" --out "$DIST/custom-out" 2>/dev/null; then
+  fail "archive accepted a prompts/custom/ override"
+fi
+pass "prompts/custom/ source refused"
 
 echo ""
 echo "All regression tests passed (version ${VERSION})."

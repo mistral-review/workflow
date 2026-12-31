@@ -19,8 +19,8 @@ ADJUDICATION MODEL (Option B Simplified):
 PROVENANCE CONTRACT:
   - Reports and replay use the provenance of the capture actually evaluated,
     never the fixture provenance.
-  - Full SHA-256 of the prompt used; any prompt hash divergence blocks
-    replay/comparison.
+  - Full SHA-256 of the normalized prompt used; any prompt hash divergence
+    blocks replay/comparison. Custom paths use stable per-mode provenance keys.
   - Fixture input content is hashed so a response cannot be replayed against
     a modified diff.
   - requested_model and returned_model are distinct fields; returned_model
@@ -47,6 +47,11 @@ Modes:
   replay (no API cost)
       Replays saved captures. Blocks on prompt/input hash divergence.
 
+Custom --general-prompt/--security-prompt paths are trusted local administrator
+inputs. Recorded scoring is refused for them; simulated output is wiring
+evidence only, and custom baseline comparison requires replayed measured
+captures with matching normalized prompt and input hashes.
+
 Usage:
     python3 harness.py                        # recorded mode, print report
     python3 harness.py --check-diffs          # validate diff coherence only
@@ -54,6 +59,8 @@ Usage:
     python3 harness.py --compare PATH --strict  # also fail on imperfect scores
     python3 harness.py --simulated            # simulated client mode
     python3 harness.py --simulated --capture-dir DIR  # save simulated captures
+    python3 harness.py --general-prompt PATH --simulated  # custom wiring only
+    python3 harness.py --security-prompt PATH --simulated # custom wiring only
     python3 harness.py --replay-dir DIR       # replay saved captures
     python3 harness.py --live --capture-dir DIR  # live mode with capture
     python3 harness.py --adjudicate DIR       # adjudicate pending captures
@@ -66,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import re
 import sys
@@ -144,6 +152,29 @@ ChangedFile: Any = None
 LineRange: Any = None
 
 
+def _prompt_contract() -> Any:
+    """Load the stdlib-only prompt contract without importing workflow dependencies."""
+    if WORKER_SRC.exists() and str(WORKER_SRC) not in sys.path:
+        sys.path.insert(0, str(WORKER_SRC))
+    try:
+        return importlib.import_module("worker.prompts")
+    except ImportError as error:
+        raise RuntimeError("custom prompt evaluation requires apps/worker/src/worker/prompts.py") from error
+
+
+def _prompt_selection(fixture: Fixture) -> Any:
+    contract = _prompt_contract()
+    manifest = contract.load_manifest(REPO_ROOT)
+    origin = "explicit" if fixture.prompt_override is not None else "built-in"
+    return contract.read_prompt_file(
+        fixture.prompt_path,
+        mode=fixture.mode,
+        manifest=manifest,
+        origin=origin,
+        display_path=str(fixture.prompt_path),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Local fallbacks
 # ---------------------------------------------------------------------------
@@ -186,8 +217,16 @@ def full_sha256(data: bytes) -> str:
 
 
 def compute_prompt_sha256(path: Path) -> str:
-    """Compute full SHA-256 of a prompt file."""
-    return full_sha256(path.read_bytes())
+    """Compute full SHA-256 after the contract's line-ending normalization."""
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Custom templates are rejected by the shared validator before use.
+        # Preserve the old raw-byte fallback for standalone recorded reports.
+        return full_sha256(data)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return full_sha256(normalized.encode("utf-8"))
 
 
 def compute_input_sha256(fixture: Fixture) -> str:
@@ -322,11 +361,22 @@ class Fixture:
     fixture_provenance_type: ProvenanceType = "synthetic"
     fixture_prompt_sha256: dict[str, str] = field(default_factory=dict)
     fixture_input_sha256: str = ""
+    prompt_override: Path | None = None
 
     @property
     def prompt_path(self) -> Path:
-        name = "security.md" if self.mode == "security" else "review.md"
-        return PROMPTS_DIR / name
+        if self.prompt_override is not None:
+            return self.prompt_override
+        return PROMPTS_DIR / self.prompt_key
+
+    @property
+    def prompt_key(self) -> str:
+        """Stable provenance key, independent of a custom file's basename."""
+        return "security.md" if self.mode == "security" else "review.md"
+
+    @property
+    def has_custom_prompt(self) -> bool:
+        return self.prompt_override is not None
 
 
 @dataclass
@@ -599,10 +649,18 @@ def load_fixture(path: Path) -> Fixture:
     return fixture
 
 
-def load_all_fixtures() -> list[Fixture]:
+def load_all_fixtures(
+    *,
+    general_prompt: Path | None = None,
+    security_prompt: Path | None = None,
+) -> list[Fixture]:
     fixtures = []
     for path in sorted(FIXTURES_DIR.glob("*.json")):
-        fixtures.append(load_fixture(path))
+        fixture = load_fixture(path)
+        override = security_prompt if fixture.mode == "security" else general_prompt
+        if override is not None:
+            fixture.prompt_override = override
+        fixtures.append(fixture)
     return fixtures
 
 
@@ -710,7 +768,7 @@ def evaluate_fixture(
     # Hash divergence checks (Blocker 2: fail closed on missing hashes)
     prompt_hash_match = True
     staleness_note = ""
-    current_prompt_name = fixture.prompt_path.name
+    current_prompt_name = fixture.prompt_key
 
     if prov.prompt_sha256:
         recorded_hash = prov.prompt_sha256.get(current_prompt_name)
@@ -835,7 +893,7 @@ def save_capture(
     """
     capture_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt_sha256 = {fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)}
+    prompt_sha256 = {fixture.prompt_key: compute_prompt_sha256(fixture.prompt_path)}
     input_sha256 = compute_input_sha256(fixture)
 
     capture = {
@@ -1009,11 +1067,16 @@ def adjudicate_capture(
     tmp_path.rename(capture_path)
 
 
-def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureResult]:
-    """Replay saved captures. Fails closed on hash divergence or missing hashes.
+def replay_captures(
+    fixtures: list[Fixture],
+    capture_dir: Path,
+    *,
+    require_measured: bool = False,
+) -> list[FixtureResult]:
+    """Replay captures, with measured provenance required for custom prompts.
 
-    Blocker fix: any prompt/input divergence OR missing/empty required hash
-    blocks replay with exit 2. Missing mode/key/hash must not bypass validation.
+    Any prompt/input divergence or missing hash blocks replay with exit 2.
+    Custom-prompt replay and baseline comparison require measured captures.
     """
     results = []
     for fixture in fixtures:
@@ -1023,7 +1086,7 @@ def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureR
             sys.exit(2)
         output, prov, _ = load_capture(capture_path)
 
-        current_prompt_name = fixture.prompt_path.name
+        current_prompt_name = fixture.prompt_key
 
         # Prompt hash: fail closed on missing key, empty value, or divergence.
         recorded_prompt_hash = prov.prompt_sha256.get(current_prompt_name)
@@ -1062,6 +1125,13 @@ def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureR
             sys.exit(2)
 
         prov_type = prov.type
+        if require_measured and prov_type != "measured":
+            print(
+                f"error: {fixture.id}: custom-prompt replay/comparison requires measured captures, got {prov_type}",
+                file=sys.stderr,
+            )
+            print("       Recapture via --live and re-adjudicate before comparing.", file=sys.stderr)
+            sys.exit(2)
         adj_status = prov.adjudication_status
         print(f"  Replaying {fixture.id} (type={prov_type}, adjudication={adj_status})...", file=sys.stderr)
         results.append(evaluate_fixture(fixture, output, provenance=prov))
@@ -1302,14 +1372,15 @@ def build_report_json(
 
 def compute_prompt_hashes(fixtures: list[Fixture]) -> dict[str, str]:
     hashes: dict[str, str] = {}
-    seen: set[Path] = set()
+    seen: set[str] = set()
     for fixture in fixtures:
+        key = fixture.prompt_key
         path = fixture.prompt_path
-        if path in seen:
+        if key in seen:
             continue
-        seen.add(path)
+        seen.add(key)
         if path.exists():
-            hashes[path.name] = compute_prompt_sha256(path)
+            hashes[key] = compute_prompt_sha256(path)
     return hashes
 
 
@@ -1466,6 +1537,17 @@ def _output_from_validated(validated: Any) -> ModelOutput:
     )
 
 
+def _render_fixture_prompt(fixture: Fixture) -> str:
+    values = {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"}
+    if fixture.prompt_override is None:
+        # Keep the original default path byte-for-byte and dependency-light.
+        template = fixture.prompt_path.read_text(encoding="utf-8")
+        return render_prompt(template, values)
+    contract = _prompt_contract()
+    selection = _prompt_selection(fixture)
+    return contract.assemble_prompt(selection, values, render_prompt)
+
+
 def run_live(fixture: Fixture) -> tuple[ModelOutput, str, str | None]:
     """Run a fixture against the live Mistral API.
 
@@ -1498,11 +1580,7 @@ def run_live(fixture: Fixture) -> tuple[ModelOutput, str, str | None]:
 
     REQUESTED_MODEL = "mistral-5-flash"
 
-    template = fixture.prompt_path.read_text(encoding="utf-8")
-    system_prompt = render_prompt(
-        template,
-        {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"},
-    )
+    system_prompt = _render_fixture_prompt(fixture)
     context_text = render_context_text(fixture)
 
     request = ChatCompletionRequest(
@@ -1605,8 +1683,7 @@ def run_simulated(fixture: Fixture) -> tuple[ModelOutput, str, str | None]:
 
     REQUESTED_MODEL = "mistral-5-flash"
 
-    template = fixture.prompt_path.read_text(encoding="utf-8")
-    render_prompt(template, {"REVIEW_MODE": fixture.mode, "BOT_NAME": "mistral-review"})
+    _render_fixture_prompt(fixture)
     render_context_text(fixture)
 
     client = SimulatedMistralClient(fixture)
@@ -1635,6 +1712,10 @@ def main() -> int:
     )
     parser.add_argument("--live", action="store_true", help="Live API mode (requires MISTRAL_API_KEY)")
     parser.add_argument("--simulated", action="store_true", help="Simulated client mode (no API cost)")
+    parser.add_argument("--general-prompt", metavar="PATH", help="Evaluate general fixtures with this trusted template")
+    parser.add_argument(
+        "--security-prompt", metavar="PATH", help="Evaluate security fixtures with this trusted template"
+    )
     parser.add_argument("--write-baseline", metavar="PATH", help="Write baseline JSON to PATH")
     parser.add_argument("--compare", metavar="PATH", help="Compare against baseline at PATH")
     parser.add_argument("--strict", action="store_true", help="With --compare: also fail on imperfect scores")
@@ -1656,7 +1737,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    fixtures = load_all_fixtures()
+    general_prompt = Path(args.general_prompt).expanduser().resolve() if args.general_prompt else None
+    security_prompt = Path(args.security_prompt).expanduser().resolve() if args.security_prompt else None
+    fixtures = load_all_fixtures(general_prompt=general_prompt, security_prompt=security_prompt)
     if args.fixture:
         fixtures = [f for f in fixtures if f.id == args.fixture]
         if not fixtures:
@@ -1666,6 +1749,7 @@ def main() -> int:
     if not fixtures:
         print("error: no fixtures found", file=sys.stderr)
         return 2
+    custom_fixtures = [fixture for fixture in fixtures if fixture.has_custom_prompt]
 
     # Diff coherence check
     if args.check_diffs:
@@ -1689,10 +1773,36 @@ def main() -> int:
     if args.adjudicate:
         return _run_adjudication(Path(args.adjudicate), fixtures, args.adjudicate_by, fixture_filter=args.fixture)
 
+    if custom_fixtures:
+        try:
+            for fixture in custom_fixtures:
+                _prompt_selection(fixture)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"error: invalid custom prompt: {error}", file=sys.stderr)
+            return 2
+        if not (args.replay_dir or args.live or args.simulated):
+            print(
+                "error: recorded scores cannot evaluate a custom prompt; "
+                "use --simulated for wiring evidence or --live for an authorized measurement",
+                file=sys.stderr,
+            )
+            return 2
+        if (args.compare or args.write_baseline) and not args.replay_dir:
+            print(
+                "error: custom-prompt comparison requires replayed measured captures "
+                "whose prompt hashes match the selected templates",
+                file=sys.stderr,
+            )
+            return 2
+
     # Run evaluation
     if args.replay_dir:
         print(f"Replay mode: loading captures from {args.replay_dir}...", file=sys.stderr)
-        results = replay_captures(fixtures, Path(args.replay_dir))
+        results = replay_captures(
+            fixtures,
+            Path(args.replay_dir),
+            require_measured=bool(custom_fixtures),
+        )
     elif args.live:
         print("Live mode: calling the Mistral API...", file=sys.stderr)
         results = []
@@ -1714,13 +1824,18 @@ def main() -> int:
                 captured_at=datetime.now(UTC).isoformat(),
                 requested_model=req_model,
                 returned_model=ret_model,
-                prompt_sha256={fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)},
+                prompt_sha256={fixture.prompt_key: compute_prompt_sha256(fixture.prompt_path)},
                 input_sha256=compute_input_sha256(fixture),
                 adjudication_status="pending",
             )
             results.append(evaluate_fixture(fixture, output, provenance=prov))
     elif args.simulated:
         print("Simulated mode: exercising live code path...", file=sys.stderr)
+        if custom_fixtures:
+            print(
+                "Custom-prompt simulation is wiring evidence only, not measured review quality.",
+                file=sys.stderr,
+            )
         _try_import_worker()
         if not _worker_available:
             print("error: simulated mode requires the worker package", file=sys.stderr)
@@ -1743,7 +1858,7 @@ def main() -> int:
                 captured_at=datetime.now(UTC).isoformat(),
                 requested_model=req_model,
                 returned_model=ret_model,
-                prompt_sha256={fixture.prompt_path.name: compute_prompt_sha256(fixture.prompt_path)},
+                prompt_sha256={fixture.prompt_key: compute_prompt_sha256(fixture.prompt_path)},
                 input_sha256=compute_input_sha256(fixture),
                 adjudication_status="pending",
             )
@@ -1808,7 +1923,7 @@ def main() -> int:
         elif args.live:
             mode_label = "LIVE"
         elif args.simulated:
-            mode_label = "SIMULATED"
+            mode_label = "SIMULATED (wiring only; not measured quality)" if custom_fixtures else "SIMULATED"
         else:
             mode_label = "RECORDED"
         print_report(results, title=f"Prompt Regression Report ({mode_label} mode)")

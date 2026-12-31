@@ -8,6 +8,7 @@ from typing import Any
 import mistralai.workflows as workflows
 from mistralai.workflows.plugins.triggers import github
 
+from ...prompts import PromptContractError, PromptSelection, assemble_prompt, select_prompt
 from .filters import ConfigurationError, bot_name, evaluate_github_payload
 from .github import (
     GitHubSession,
@@ -126,21 +127,26 @@ def _app_root() -> Path:
     return Path(__file__).resolve().parents[6]
 
 
-def _read_prompt(config: ReviewConfig, mode: str) -> str:
+def _select_prompt(config: ReviewConfig, mode: str) -> PromptSelection:
     relative = config.security_prompt_path if mode == "security" else config.review_prompt_path
-    root = _app_root()
-    candidate = (root / relative).resolve()
     try:
-        candidate.relative_to(root)
-    except ValueError:
-        raise ConfigurationError("prompt paths must stay inside the app root") from None
-    try:
-        template = candidate.read_text(encoding="utf-8")
-    except OSError:
-        raise ConfigurationError(f"could not read prompt template: {relative}") from None
-    if len(template) > 100_000:
-        raise ConfigurationError(f"prompt template is too large: {relative}")
-    return template
+        return select_prompt(_app_root(), mode, relative)
+    except PromptContractError as error:
+        raise ConfigurationError(str(error)) from None
+
+
+def _read_prompt(config: ReviewConfig, mode: str) -> str:
+    return _select_prompt(config, mode).template
+
+
+def _log_prompt_selection(selection: PromptSelection) -> None:
+    import structlog
+
+    structlog.get_logger(__name__).info(
+        "review prompt selected",
+        prompt_origin=selection.origin,
+        prompt_sha256=selection.short_sha256,
+    )
 
 
 def _dict_response(payload: Any) -> dict[str, Any]:
@@ -518,14 +524,16 @@ async def analyze_review(input: AnalyzeReviewInput) -> ReviewAnalysis:
     context = input.context
     target = plan.target
     try:
-        template = _read_prompt(plan.config, target.mode)
-        system_prompt = render_prompt(
-            template,
+        selection = _select_prompt(plan.config, target.mode)
+        system_prompt = assemble_prompt(
+            selection,
             {
                 "REVIEW_MODE": target.mode,
                 "BOT_NAME": bot_name(plan.config.github_app_bot_login),
             },
+            render_prompt,
         )
+        _log_prompt_selection(selection)
     except (ConfigurationError, ValueError) as error:
         raise workflows.WorkflowError(str(error), non_retryable=True) from None
 

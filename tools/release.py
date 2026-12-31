@@ -7,6 +7,9 @@ Release contract (mirrors the consumer in the sibling CLI repository,
 - Archive asset: ``mistral-review-workflow_X.Y.Z.tar.gz``
   - ``mistral.json`` sits at the archive root (no wrapping directory).
   - ``mistral.json`` has ``"kind": "app"`` and no ``deployment`` block.
+  - ``prompts/review.md``, ``prompts/security.md`` and ``prompts/manifest.json``
+    are required and validated; ``prompts/custom/`` is always refused.
+  - Entries and gzip metadata are deterministic for identical source bytes.
 - Checksums asset: ``checksums.txt``, external to the archive, in
   ``sha256sum`` format::
 
@@ -26,7 +29,9 @@ secret material are refused. Usage::
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import importlib
 import io
 import json
 import re
@@ -41,6 +46,10 @@ VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 ASSET_PREFIX = "mistral-review-workflow_"
 CHECKSUMS_FILE = "checksums.txt"
 MANIFEST_FILE = "mistral.json"
+PROMPT_MANIFEST_FILE = "prompts/manifest.json"
+PROMPT_DEFAULT_FILES = frozenset({"prompts/review.md", "prompts/security.md"})
+REQUIRED_PROMPT_FILES = frozenset({PROMPT_MANIFEST_FILE, *PROMPT_DEFAULT_FILES})
+CUSTOM_PROMPT_PREFIX = "prompts/custom/"
 
 # --- Whitelist: the only paths that may enter the archive -------------------
 
@@ -121,12 +130,57 @@ SKIP_CONTENT_SCAN = frozenset(
     {
         "tools/release.py",
         "tools/test_release.py",
+        "apps/worker/src/worker/prompts.py",
     }
 )
 
 
 class ReleaseError(Exception):
     """A contract violation that must abort the release."""
+
+
+def _prompt_contract():
+    """Import the stdlib-only shared prompt contract from the app source."""
+    worker_src = Path(__file__).resolve().parents[1] / "apps" / "worker" / "src"
+    if str(worker_src) not in sys.path:
+        sys.path.insert(0, str(worker_src))
+    try:
+        return importlib.import_module("worker.prompts")
+    except ImportError:
+        raise ReleaseError("shared prompt contract module is unavailable") from None
+
+
+def _validate_source_prompts(source: Path) -> None:
+    contract = _prompt_contract()
+    try:
+        manifest = contract.load_manifest(source)
+        for mode in ("general", "security"):
+            relative = manifest.modes[mode].default
+            contract.read_prompt_file(
+                source / relative,
+                mode=mode,
+                manifest=manifest,
+                origin="built-in",
+                display_path=relative,
+            )
+    except contract.PromptContractError as error:
+        raise ReleaseError(str(error)) from None
+
+
+def _validate_archive_prompts(entries: dict[str, bytes]) -> None:
+    contract = _prompt_contract()
+    try:
+        manifest = contract.parse_manifest(entries[PROMPT_MANIFEST_FILE], source=PROMPT_MANIFEST_FILE)
+        for mode in ("general", "security"):
+            relative = manifest.modes[mode].default
+            contract.validate_template_bytes(
+                entries[relative],
+                path=relative,
+                mode=mode,
+                manifest=manifest,
+            )
+    except contract.PromptContractError as error:
+        raise ReleaseError(str(error)) from None
 
 
 def _validate_version(version: str) -> str:
@@ -144,6 +198,11 @@ def _is_whitelisted(rel: PurePosixPath) -> bool:
     if name in WHITELIST_FILES:
         return True
     return any(name.startswith(prefix) for prefix in WHITELIST_DIRS)
+
+
+def _is_custom_prompt_path(rel: PurePosixPath) -> bool:
+    name = rel.as_posix()
+    return name == CUSTOM_PROMPT_PREFIX.rstrip("/") or name.startswith(CUSTOM_PROMPT_PREFIX)
 
 
 def _is_skipped(rel: PurePosixPath) -> bool:
@@ -177,6 +236,8 @@ def collect_files(source: Path) -> list[PurePosixPath]:
     collected: list[PurePosixPath] = []
     for path in sorted(source.rglob("*")):
         rel = PurePosixPath(path.relative_to(source).as_posix())
+        if _is_custom_prompt_path(rel):
+            raise ReleaseError("prompts/custom/ overrides are deployment-local and must not be archived")
         if path.is_symlink():
             if _is_whitelisted(rel) and not _is_skipped(rel):
                 raise ReleaseError(f"symlink inside whitelist: {rel}")
@@ -191,8 +252,10 @@ def collect_files(source: Path) -> list[PurePosixPath]:
             raise ReleaseError(f"denied file inside whitelist: {rel}")
         collected.append(rel)
     names = {rel.as_posix() for rel in collected}
-    if MANIFEST_FILE not in names:
-        raise ReleaseError(f"required root file {MANIFEST_FILE!r} is missing")
+    required = {MANIFEST_FILE, *REQUIRED_PROMPT_FILES}
+    missing = sorted(required - names)
+    if missing:
+        raise ReleaseError(f"required runtime file(s) missing: {', '.join(missing)}")
     return collected
 
 
@@ -235,9 +298,10 @@ def create_archive(source: Path, out_dir: Path, version: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     archive_path = out_dir / asset
 
-    # Validate the manifest before writing anything.
+    # Validate the app and prompt manifests before writing anything.
     manifest_data = (source / MANIFEST_FILE).read_bytes()
     _validate_manifest(manifest_data)
+    _validate_source_prompts(source)
 
     entries: list[tuple[PurePosixPath, bytes]] = []
     for rel in files:
@@ -246,18 +310,20 @@ def create_archive(source: Path, out_dir: Path, version: str) -> Path:
         entries.append((rel, data))
 
     # Write the archive: every file at the root, no wrapping directory,
-    # deterministic ordering, fixed permissions.
-    with tarfile.open(archive_path, "w:gz") as tar:
-        for rel, data in entries:
-            info = tarfile.TarInfo(name=rel.as_posix())
-            info.size = len(data)
-            info.mode = 0o644
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            tar.addfile(info, io.BytesIO(data))
+    # deterministic ordering, fixed permissions, and fixed gzip metadata.
+    with archive_path.open("wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w") as tar:
+                for rel, data in entries:
+                    info = tarfile.TarInfo(name=rel.as_posix())
+                    info.size = len(data)
+                    info.mode = 0o644
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    tar.addfile(info, io.BytesIO(data))
 
     # External checksums file, sha256sum format, for the archive itself.
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
@@ -281,11 +347,14 @@ def verify_archive(archive_path: Path) -> None:
 
     seen: set[str] = set()
     manifest_data: bytes | None = None
+    prompt_entries: dict[str, bytes] = {}
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar:
             member_name = member.name
             if member_name.startswith("/") or ".." in PurePosixPath(member_name).parts:
                 raise ReleaseError(f"unsafe path in archive: {member_name!r}")
+            if _is_custom_prompt_path(PurePosixPath(member_name)):
+                raise ReleaseError("prompts/custom/ overrides are deployment-local and must not be archived")
             if not member.isfile():
                 raise ReleaseError(f"non-regular entry in archive: {member_name!r}")
             if member_name in seen:
@@ -303,11 +372,17 @@ def verify_archive(archive_path: Path) -> None:
             _scan_content(rel, data)
             if member_name == MANIFEST_FILE:
                 manifest_data = data
+            if member_name in REQUIRED_PROMPT_FILES:
+                prompt_entries[member_name] = data
 
     if MANIFEST_FILE not in seen:
         raise ReleaseError(f"{MANIFEST_FILE} not found at the archive root")
     assert manifest_data is not None
     _validate_manifest(manifest_data)
+    missing_prompts = sorted(REQUIRED_PROMPT_FILES - seen)
+    if missing_prompts:
+        raise ReleaseError(f"required prompt file(s) missing: {', '.join(missing_prompts)}")
+    _validate_archive_prompts(prompt_entries)
 
     # Verify the external checksums file if it sits next to the archive.
     checksums_path = archive_path.parent / CHECKSUMS_FILE

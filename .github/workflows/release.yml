@@ -261,5 +261,6 @@ jobs:
             "release-assets/checksums.txt" \
             --verify-tag \
             --title "$TAG" \
-            --notes "Mistral Review workflow $VERSION. Assets: mistral-review-workflow_${VERSION}.tar.gz and checksums.txt (SHA256, sha256sum format), built from the tagged commit on main. See docs/release-contract.md."
+            --notes "Mistral Review workflow $VERSION. Assets: mistral-review-workflow_${VERSION}.tar.gz and checksums.txt (SHA256, sha256sum format), built from the tagged commit on main. See docs/release-contract.md.
+          minimum-cli-version: 0.3.0"
           echo "Published GitHub release $TAG"
