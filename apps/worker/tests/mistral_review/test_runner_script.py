@@ -7,10 +7,7 @@ from uuid import UUID
 
 import pytest
 
-RUNNER_PATH = (
-    Path(__file__).resolve().parents[4]
-    / "tools/test_workflow.py"
-)
+RUNNER_PATH = Path(__file__).resolve().parents[4] / "tools/test_workflow.py"
 
 
 def _load_runner():
@@ -42,9 +39,7 @@ def _fake_client(outcomes):
             raise outcome
         return outcome
 
-    client = SimpleNamespace(
-        workflows=SimpleNamespace(execute_workflow_async=execute_workflow_async)
-    )
+    client = SimpleNamespace(workflows=SimpleNamespace(execute_workflow_async=execute_workflow_async))
     return client, calls
 
 
@@ -169,9 +164,7 @@ def test_import_module_supports_package_relative_imports(tmp_path):
 def test_import_module_keeps_standalone_sibling_imports(tmp_path):
     (tmp_path / "runner_standalone_helper.py").write_text("VALUE = 42\n")
     workflow = tmp_path / "standalone_workflow.py"
-    workflow.write_text(
-        "import runner_standalone_helper\nRESULT = runner_standalone_helper.VALUE\n"
-    )
+    workflow.write_text("import runner_standalone_helper\nRESULT = runner_standalone_helper.VALUE\n")
 
     try:
         module = runner._import_module(workflow)

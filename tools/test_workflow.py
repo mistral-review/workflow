@@ -296,7 +296,7 @@ def _is_registration_propagation_error(error: Exception) -> bool:
         return False
     try:
         payload = json.loads(getattr(error, "body", "") or "")
-    except (TypeError, json.JSONDecodeError):
+    except TypeError, json.JSONDecodeError:
         return False
     return isinstance(payload, dict) and payload.get("code") in _REGISTRATION_PROPAGATION_CODES
 

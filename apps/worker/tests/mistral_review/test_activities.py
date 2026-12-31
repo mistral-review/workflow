@@ -225,9 +225,7 @@ class FakeSession:
     async def delete_reaction(self, repository, comment_id, reaction_id):
         self.deleted_reactions.append((comment_id, reaction_id))
         self.reactions[comment_id] = [
-            reaction
-            for reaction in self.reactions.get(comment_id, [])
-            if reaction["id"] != reaction_id
+            reaction for reaction in self.reactions.get(comment_id, []) if reaction["id"] != reaction_id
         ]
 
     async def close(self):
@@ -284,9 +282,7 @@ def test_analyze_activity_allows_fifteen_minutes_per_attempt():
 
 
 @pytest.mark.parametrize("chunked", [False, True], ids=["text", "thinking-chunks"])
-async def test_analyze_uses_structured_output_and_validates_locations(
-    monkeypatch, chunked
-):
+async def test_analyze_uses_structured_output_and_validates_locations(monkeypatch, chunked):
     analysis = ReviewAnalysis(
         verdict="patch_incorrect",
         summary="One issue was found.",
@@ -317,9 +313,7 @@ async def test_analyze_uses_structured_output_and_validates_locations(
         context_text="diff context",
     )
 
-    result = await analyze_logic(
-        AnalyzeReviewInput(plan=make_plan(mistral_model="test-model"), context=context)
-    )
+    result = await analyze_logic(AnalyzeReviewInput(plan=make_plan(mistral_model="test-model"), context=context))
 
     assert len(result.findings) == 1
     assert any("missing.py" in item for item in result.coverage_limits)
@@ -338,9 +332,7 @@ async def test_analyze_uses_structured_output_and_validates_locations(
 
 async def test_status_activity_reconciles_comment_and_reactions(fake_session):
     plan = status_plan()
-    starting = await review_status_logic(
-        ReviewStatusInput(plan=plan, status="starting")
-    )
+    starting = await review_status_logic(ReviewStatusInput(plan=plan, status="starting"))
     comment_id = starting.status_comment_id
 
     assert starting.head_sha == "abc123"
@@ -348,39 +340,27 @@ async def test_status_activity_reconciles_comment_and_reactions(fake_session):
     assert fake_session.added_reactions == [(789, "eyes")]
     assert "🚀 **Starting**" in fake_session.issue_comments[0]["body"]
 
-    running = await review_status_logic(
-        ReviewStatusInput(plan=plan, status="running", state=starting)
-    )
+    running = await review_status_logic(ReviewStatusInput(plan=plan, status="running", state=starting))
 
     assert running.status_comment_id == comment_id
     assert "⚙️ **Running**" in fake_session.issue_comments[0]["body"]
 
-    completed = await review_status_logic(
-        ReviewStatusInput(plan=plan, status="completed", state=running)
-    )
+    completed = await review_status_logic(ReviewStatusInput(plan=plan, status="completed", state=running))
 
     assert completed.status_comment_id == comment_id
     assert "✅ **Completed**" in fake_session.issue_comments[0]["body"]
     assert fake_session.added_reactions == [(789, "eyes"), (789, "+1")]
-    assert [
-        reaction["content"] for reaction in fake_session.reactions[789]
-    ] == ["+1"]
+    assert [reaction["content"] for reaction in fake_session.reactions[789]] == ["+1"]
 
-    await review_status_logic(
-        ReviewStatusInput(plan=plan, status="completed", state=completed)
-    )
+    await review_status_logic(ReviewStatusInput(plan=plan, status="completed", state=completed))
 
     assert len(fake_session.issue_comments) == 1
     assert fake_session.added_reactions == [(789, "eyes"), (789, "+1")]
 
 
-async def test_status_activity_failure_recovers_comment_and_uses_minus_one(
-    fake_session
-):
+async def test_status_activity_failure_recovers_comment_and_uses_minus_one(fake_session):
     plan = status_plan()
-    starting = await review_status_logic(
-        ReviewStatusInput(plan=plan, status="starting")
-    )
+    starting = await review_status_logic(ReviewStatusInput(plan=plan, status="starting"))
 
     failed = await review_status_logic(
         ReviewStatusInput(
@@ -398,9 +378,7 @@ async def test_status_activity_failure_recovers_comment_and_uses_minus_one(
     assert "❌ **Failed**" in body
     assert "**Error**: Review step failed: analyzing review" in body
     assert fake_session.added_reactions == [(789, "eyes"), (789, "-1")]
-    assert [
-        reaction["content"] for reaction in fake_session.reactions[789]
-    ] == ["-1"]
+    assert [reaction["content"] for reaction in fake_session.reactions[789]] == ["-1"]
 
 
 async def test_status_activity_does_not_reuse_foreign_marker(fake_session):
@@ -431,13 +409,9 @@ async def test_status_activity_does_not_reuse_foreign_marker(fake_session):
 
 async def test_status_activity_skips_reactions_without_trigger_comment(fake_session):
     plan = status_plan(event_name="pull_request")
-    starting = await review_status_logic(
-        ReviewStatusInput(plan=plan, status="starting")
-    )
+    starting = await review_status_logic(ReviewStatusInput(plan=plan, status="starting"))
 
-    await review_status_logic(
-        ReviewStatusInput(plan=plan, status="completed", state=starting)
-    )
+    await review_status_logic(ReviewStatusInput(plan=plan, status="completed", state=starting))
 
     assert fake_session.added_reactions == []
     assert "Pull request by @alice" in fake_session.issue_comments[0]["body"]
@@ -449,9 +423,7 @@ async def test_status_reaction_survives_comment_failure(fake_session, monkeypatc
 
     monkeypatch.setattr(fake_session, "post_json", fail_post)
 
-    result = await review_status_logic(
-        ReviewStatusInput(plan=status_plan(), status="starting")
-    )
+    result = await review_status_logic(ReviewStatusInput(plan=status_plan(), status="starting"))
 
     assert result.head_sha == "abc123"
     assert result.status_comment_id is None
@@ -467,9 +439,7 @@ async def test_status_activity_does_not_block_review_on_github_failure(
 
     monkeypatch.setattr(GitHubSession, "connect", fail_connect)
 
-    result = await review_status_logic(
-        ReviewStatusInput(plan=status_plan(), status="starting")
-    )
+    result = await review_status_logic(ReviewStatusInput(plan=status_plan(), status="starting"))
 
     assert result == ReviewStatusState()
 
@@ -590,11 +560,7 @@ async def test_summary_is_updated_across_deliveries(fake_session):
             analysis=analysis,
         )
     )
-    next_plan = plan.model_copy(
-        update={
-            "target": plan.target.model_copy(update={"delivery_id": "delivery-2"})
-        }
-    )
+    next_plan = plan.model_copy(update={"target": plan.target.model_copy(update={"delivery_id": "delivery-2"})})
     second = await publish_logic(
         PublishReviewInput(
             plan=next_plan,

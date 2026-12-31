@@ -80,9 +80,7 @@ def _contains_keyword(comment_body: str, keyword: str) -> bool:
     return bool(pattern.search(comment_body))
 
 
-def evaluate_github_payload(
-    headers: dict[str, str], body: Any, config: ReviewConfig
-) -> ReviewDecision:
+def evaluate_github_payload(headers: dict[str, str], body: Any, config: ReviewConfig) -> ReviewDecision:
     normalized_headers = {str(key).lower(): str(value) for key, value in headers.items()}
     event_name = normalized_headers.get("x-github-event", "").strip().casefold()
     delivery_id = normalized_headers.get("x-github-delivery", "").strip()

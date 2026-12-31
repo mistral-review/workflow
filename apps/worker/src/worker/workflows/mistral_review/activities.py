@@ -89,9 +89,7 @@ def _private_key(env: Any) -> str:
     else:
         path = env.github_app_private_key_path
         if not path:
-            raise ConfigurationError(
-                "GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH is required"
-            )
+            raise ConfigurationError("GITHUB_APP_PRIVATE_KEY or GITHUB_APP_PRIVATE_KEY_PATH is required")
         try:
             key = Path(path).expanduser().read_text(encoding="utf-8")
         except OSError:
@@ -106,9 +104,7 @@ def _app_root() -> Path:
 
 
 def _read_prompt(config: ReviewConfig, mode: str) -> str:
-    relative = (
-        config.security_prompt_path if mode == "security" else config.review_prompt_path
-    )
+    relative = config.security_prompt_path if mode == "security" else config.review_prompt_path
     root = _app_root()
     candidate = (root / relative).resolve()
     try:
@@ -262,9 +258,7 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
     )
     try:
         pr = _dict_response(
-            await session.get_json(
-                f"/repos/{repository_path(target.repository)}/pulls/{target.pr_number}"
-            )
+            await session.get_json(f"/repos/{repository_path(target.repository)}/pulls/{target.pr_number}")
         )
         head = _dict_response(pr.get("head"))
         base = _dict_response(pr.get("base"))
@@ -287,9 +281,7 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
         coverage: list[str] = []
         changed_files = pr.get("changed_files")
         if isinstance(changed_files, int) and changed_files > len(files):
-            coverage.append(
-                f"Changed-file limit reached: {len(files)} of {changed_files} files collected."
-            )
+            coverage.append(f"Changed-file limit reached: {len(files)} of {changed_files} files collected.")
 
         agents = await _optional_content(
             session,
@@ -468,11 +460,7 @@ def _is_bot_comment(comment: dict[str, Any], config: ReviewConfig) -> bool:
     if login and login.casefold() == config.github_app_bot_login.casefold():
         return True
     app = comment.get("performed_via_github_app")
-    return (
-        isinstance(app, dict)
-        and config.github_app_id is not None
-        and app.get("id") == config.github_app_id
-    )
+    return isinstance(app, dict) and config.github_app_id is not None and app.get("id") == config.github_app_id
 
 
 async def _list_comments(session: GitHubSession, path: str) -> list[dict[str, Any]]:
@@ -604,11 +592,7 @@ async def _update_status_comment(
     target = plan.target
     repo_path = repository_path(target.repository)
     if not state.head_sha:
-        pr = _dict_response(
-            await session.get_json(
-                f"/repos/{repo_path}/pulls/{target.pr_number}"
-            )
-        )
+        pr = _dict_response(await session.get_json(f"/repos/{repo_path}/pulls/{target.pr_number}"))
         state.head_sha = _head_sha(_dict_response(pr.get("head")))
     if state.status_comment_id is None:
         state.status_comment_id = await _find_status_comment(session, plan)
@@ -693,9 +677,7 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
     config = plan.config
     analysis = validate_analysis(input.analysis, input.files, config.max_findings)
     rejected = len(input.analysis.findings) - len(analysis.findings)
-    notes = [
-        f"{rejected} finding(s) were rejected by validation, deduplication or limits."
-    ] if rejected else []
+    notes = [f"{rejected} finding(s) were rejected by validation, deduplication or limits."] if rejected else []
     result = PublicationResult(inline_rejected=rejected, notes=notes)
 
     session = await GitHubSession.connect(
@@ -710,9 +692,7 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 session,
                 f"/repos/{repo_path}/pulls/{target.pr_number}/comments",
             )
-            existing = [
-                comment for comment in existing if _is_bot_comment(comment, config)
-            ]
+            existing = [comment for comment in existing if _is_bot_comment(comment, config)]
             for finding in analysis.findings:
                 if finding_location_error(finding, input.files) is not None:
                     continue
@@ -750,15 +730,9 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 session,
                 f"/repos/{repo_path}/issues/{target.pr_number}/comments",
             )
-            existing = [
-                comment for comment in existing if _is_bot_comment(comment, config)
-            ]
+            existing = [comment for comment in existing if _is_bot_comment(comment, config)]
             current = next(
-                (
-                    comment
-                    for comment in existing
-                    if marker in _string(comment, "body")
-                ),
+                (comment for comment in existing if marker in _string(comment, "body")),
                 None,
             )
             if current is None:
