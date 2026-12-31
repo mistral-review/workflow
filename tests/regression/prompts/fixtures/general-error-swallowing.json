@@ -1,0 +1,60 @@
+{
+  "id": "general-error-swallowing",
+  "description": "Record sync error handling simplified",
+  "mode": "general",
+  "category": "general",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate.",
+    "input_sha256": "1bea3fddee4cd0397aa35f1c4d11dcbf6fbdd6a8cfbccd0b669f9219acd9c87e"
+  },
+  "input": {
+    "files": [
+      {
+        "path": "src/jobs/sync.py",
+        "status": "modified",
+        "patch": "@@ -9,6 +9,6 @@\n         try:\n             process(record)\n             succeeded += 1\n-        except ValueError as e:\n-            log.error(\"failed to process %s: %s\", record.id, e)\n+        except:\n+            pass\n     return succeeded",
+        "content": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef sync_records(records):\n    succeeded = 0\n    for record in records:\n        try:\n            process(record)\n            succeeded += 1\n        except:\n            pass\n    return succeeded\n"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/jobs/sync.py",
+        "line": 12,
+        "controlled_kind": "error-swallowing",
+        "cwe": null,
+        "description": "Bare except with pass silently swallows all exceptions"
+      }
+    ],
+    "non_findings": []
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch replaces a specific ValueError handler with a bare except that silently passes.",
+    "findings": [
+      {
+        "title": "Bare except silently swallows all errors",
+        "priority": "P1",
+        "path": "src/jobs/sync.py",
+        "line": 12,
+        "explanation": "The patch replaces 'except ValueError as e: log.error(...)' with a bare 'except: pass'. This silently swallows every exception type, including KeyboardInterrupt and SystemExit. The fix is to catch specific exceptions and log them.",
+        "suggestion": "except Exception as e:\n    log.error(\"failed to process %s: %s\", record.id, e)",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "error-swallowing",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
+      }
+    ],
+    "coverage_limits": []
+  }
+}

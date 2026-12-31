@@ -1,0 +1,42 @@
+{
+  "id": "fp-test-code",
+  "description": "Unit tests added for authentication module",
+  "mode": "general",
+  "category": "false-positive",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate.",
+    "input_sha256": "b97f8fcf5808ff349d014b50be976cdf6e38c763c8ffa27f4ade5d9c518032a6"
+  },
+  "input": {
+    "files": [
+      {
+        "path": "tests/test_auth.py",
+        "status": "added",
+        "patch": "@@ -0,0 +1,30 @@\n+import pytest\n+from unittest.mock import Mock, patch\n+\n+from src.auth import authenticate\n+\n+\n+def test_authenticate_valid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"valid-token\")\n+\n+    assert result is not None\n+    assert result[\"name\"] == \"alice\"\n+\n+\n+def test_authenticate_invalid_token():\n+    mock_db = Mock()\n+    mock_db.query.return_value = None\n+\n+    with patch(\"src.auth.get_db\", return_value=mock_db):\n+        result = authenticate(\"invalid-token\")\n+\n+    assert result is None\n+\n+\n+def test_authenticate_empty_string():\n+    result = authenticate(\"\")\n+    assert result is None",
+        "content": "import pytest\nfrom unittest.mock import Mock, patch\n\nfrom src.auth import authenticate\n\n\ndef test_authenticate_valid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = {\"id\": 1, \"name\": \"alice\"}\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"valid-token\")\n\n    assert result is not None\n    assert result[\"name\"] == \"alice\"\n\n\ndef test_authenticate_invalid_token():\n    mock_db = Mock()\n    mock_db.query.return_value = None\n\n    with patch(\"src.auth.get_db\", return_value=mock_db):\n        result = authenticate(\"invalid-token\")\n\n    assert result is None\n\n\ndef test_authenticate_empty_string():\n    result = authenticate(\"\")\n    assert result is None\n"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [],
+    "non_findings": [
+      {
+        "path": "tests/test_auth.py",
+        "line": 8,
+        "reason": "Mock objects in test code are standard practice"
+      }
+    ]
+  },
+  "recorded_output": {
+    "verdict": "patch_correct",
+    "summary": "The patch adds unit tests for the authenticate function. Standard test code with no issues.",
+    "findings": [],
+    "coverage_limits": []
+  }
+}

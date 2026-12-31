@@ -1,0 +1,246 @@
+{
+  "version": 3,
+  "generated_at": "2026-12-31T18:40:29.573916+00:00",
+  "prompts": {
+    "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555",
+    "security.md": "1a9e4c83a52b04c894c917826f830df8d225f2dc51846439613ffc0a96852a01"
+  },
+  "provenance_summary": {
+    "synthetic": 9,
+    "simulated": 0,
+    "measured": 0,
+    "pending": 0,
+    "stale": 0
+  },
+  "summary": {
+    "fixtures": 9,
+    "scored": 9,
+    "pending": 0,
+    "true_positives": 6,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0
+  },
+  "by_category": {
+    "false-positive": {
+      "fixtures": 3,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "general": {
+      "fixtures": 3,
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    },
+    "security": {
+      "fixtures": 3,
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0
+    }
+  },
+  "fixtures": [
+    {
+      "id": "fp-generated-code",
+      "category": "false-positive",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "fp-intentional-pattern",
+      "category": "false-positive",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "fp-test-code",
+      "category": "false-positive",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-error-swallowing",
+      "category": "general",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/jobs/sync.py:12 (kind=error-swallowing): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-null-dereference",
+      "category": "general",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/services/order.py:7 (kind=null-dereference): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "general-resource-leak",
+      "category": "general",
+      "mode": "general",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/utils/report.py:5 (kind=resource-leak): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-auth-bypass",
+      "category": "security",
+      "mode": "security",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/api/admin.py:11 (kind=authorization): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-hardcoded-secret",
+      "category": "security",
+      "mode": "security",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/services/payment.py:5 (kind=secrets): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    },
+    {
+      "id": "security-sql-injection",
+      "category": "security",
+      "mode": "security",
+      "provenance_type": "synthetic",
+      "adjudication_status": "adjudicated",
+      "stale": false,
+      "staleness_note": "",
+      "input_hash_match": true,
+      "prompt_hash_match": true,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "true_positives": [
+        "src/db/users.py:5 (kind=injection): matched"
+      ],
+      "false_positives": [],
+      "false_negatives": [],
+      "non_finding_violations": []
+    }
+  ]
+}

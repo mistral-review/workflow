@@ -103,7 +103,7 @@ jobs:
           tar -xJf "/tmp/${ARCHIVE}" -C /tmp
           echo "/tmp/shellcheck-v${VERSION}" >> "$GITHUB_PATH"
       - name: ShellCheck
-        run: shellcheck tools/*.sh tests/regression/*.sh
+        run: shellcheck tools/*.sh tests/regression/*.sh tests/regression/prompts/*.sh
       - name: Set up actionlint
         # Pinned release tarball, verified against the release's official
         # checksums.txt before anything runs; never "latest". The tarball
@@ -148,3 +148,13 @@ jobs:
         env:
           WORKER_COVERAGE: "1"
         run: bash tools/run-worker-tests.sh
+      - name: Prompt regression harness
+        # Deterministic recorded-mode evaluation of the review prompts against
+        # the fixture corpus. No API cost. Validates diff coherence, then
+        # compares against the committed baseline for relative regressions.
+        # Uses --compare mode so the exit code reflects relative regressions
+        # only (not absolute FP/FN counts, which may be non-zero in an
+        # imperfect baseline without being a regression).
+        run: |
+          python3 tests/regression/prompts/harness.py --check-diffs
+          python3 tests/regression/prompts/harness.py --compare tests/regression/prompts/baseline-report.json

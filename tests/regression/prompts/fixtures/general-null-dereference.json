@@ -1,0 +1,60 @@
+{
+  "id": "general-null-dereference",
+  "description": "Order total calculation simplified",
+  "mode": "general",
+  "category": "general",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate.",
+    "input_sha256": "9a884a41472cd13ed0aeef0fedcb69d9b3232e5392711d19ac3e9415ed0278ef"
+  },
+  "input": {
+    "files": [
+      {
+        "path": "src/services/order.py",
+        "status": "modified",
+        "patch": "@@ -4,8 +4,6 @@\n \n     def get_order_total(self, order_id):\n         order = self.db.find_order(order_id)\n-        if order is None:\n-            return 0\n         items = order.items\n         total = 0\n         for item in items:",
+        "content": "class OrderService:\n    def __init__(self, db):\n        self.db = db\n\n    def get_order_total(self, order_id):\n        order = self.db.find_order(order_id)\n        items = order.items\n        total = 0\n        for item in items:\n            total += item.price * item.quantity\n        return total\n"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/services/order.py",
+        "line": 7,
+        "controlled_kind": "null-dereference",
+        "cwe": null,
+        "description": "Null check on order removed before accessing order.items"
+      }
+    ],
+    "non_findings": []
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch removes the null check on the order object before accessing order.items.",
+    "findings": [
+      {
+        "title": "Null dereference on order.items after removing null check",
+        "priority": "P1",
+        "path": "src/services/order.py",
+        "line": 7,
+        "explanation": "The previous code checked whether order was None and returned 0. The patch removes that guard and immediately accesses order.items. When find_order returns None for a missing order_id, this raises AttributeError. The fix is to restore the null check.",
+        "suggestion": "if order is None:\n    return 0",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "null-dereference",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
+      }
+    ],
+    "coverage_limits": []
+  }
+}

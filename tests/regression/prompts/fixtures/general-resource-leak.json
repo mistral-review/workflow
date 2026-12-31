@@ -1,0 +1,66 @@
+{
+  "id": "general-resource-leak",
+  "description": "Report writing refactored from context manager to manual handle management",
+  "mode": "general",
+  "category": "general",
+  "provenance": {
+    "type": "synthetic",
+    "recorded_at": "2026-12-31T00:00:00Z",
+    "prompt_hashes": {
+      "review.md": "48d894c33cbf7173028220d33d5d0090d8b6530cc4e303470315e71fbd24c555"
+    },
+    "model": "",
+    "notes": "SYNTHETIC recording: authored to match expectations, not captured from a live model call. Metrics reflect authored expectations, not measured model behavior. Recapture via --live before using as a regression gate.",
+    "input_sha256": "2bb0a18ea1d2ffa08388bd81886d37375b97715c89c1f7ef5b4c75ef5057a391"
+  },
+  "input": {
+    "files": [
+      {
+        "path": "src/utils/report.py",
+        "status": "modified",
+        "patch": "@@ -2,8 +2,9 @@\n \n \n def write_report(data, path):\n-    with open(path, \"w\") as f:\n-        json.dump(data, f)\n+    f = open(path, \"w\")\n+    json.dump(data, f)\n+    f.close()\n \n \n def read_report(path):",
+        "content": "import json\n\n\ndef write_report(data, path):\n    f = open(path, \"w\")\n    json.dump(data, f)\n    f.close()\n\n\ndef read_report(path):\n    with open(path) as f:\n        return json.load(f)\n"
+      }
+    ]
+  },
+  "expected": {
+    "findings": [
+      {
+        "path": "src/utils/report.py",
+        "line": 5,
+        "controlled_kind": "resource-leak",
+        "cwe": null,
+        "description": "File opened without context manager; handle leaks if json.dump raises"
+      }
+    ],
+    "non_findings": [
+      {
+        "path": "src/utils/report.py",
+        "line": 10,
+        "reason": "read_report correctly uses a context manager"
+      }
+    ]
+  },
+  "recorded_output": {
+    "verdict": "patch_incorrect",
+    "summary": "The patch replaces a context manager with manual open/close in write_report.",
+    "findings": [
+      {
+        "title": "File handle leak when json.dump raises",
+        "priority": "P2",
+        "path": "src/utils/report.py",
+        "line": 5,
+        "explanation": "The patch replaces 'with open(...)' with manual 'f = open(...)' / 'f.close()'. If json.dump raises, the close() call is skipped and the file descriptor leaks. The fix is to restore the context manager.",
+        "suggestion": "with open(path, \"w\") as f:\n    json.dump(data, f)",
+        "adjudication": {
+          "status": "adjudicated",
+          "controlled_kind": "resource-leak",
+          "adjudicated_at": "2026-12-31T00:00:00Z",
+          "adjudicated_by": "fixture-author",
+          "notes": "Synthetic fixture: adjudication assigned at authoring time."
+        }
+      }
+    ],
+    "coverage_limits": []
+  }
+}
