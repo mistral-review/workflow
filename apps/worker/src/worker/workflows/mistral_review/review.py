@@ -482,6 +482,84 @@ def parse_summary_part_marker(body: str, mode: str) -> tuple[str, int] | None:
     return match.group(2), int(match.group(3))
 
 
+_PENDING_MARKER = re.compile(r"\n?<!-- mistral-review-pending:v1 \{[^}]*\} -->")
+_SUPERSEDED_MARKER = re.compile(r"\n?<!-- mistral-review-superseded:v1 \{[^}]*\} -->")
+_PENDING_MARKER_VALUE = re.compile(r'<!-- mistral-review-pending:v1 \{"revision":"([0-9a-f]+)"\} -->')
+_SUPERSEDED_MARKER_VALUE = re.compile(r"<!-- mistral-review-superseded:v1 (\{[^}]*\}) -->")
+
+#: Cap on the superseded revision list so the marker stays within the part-1
+#: overhead allowance reserved during split packing.
+MAX_SUPERSEDED_REVISIONS = 20
+
+
+def pending_marker(revision: str) -> str:
+    """Claim marker placed on the main comment while a publication is in flight.
+
+    Fencing: a publisher only commits while a fresh read shows this marker
+    pointing at its own revision, so a concurrent publisher that overwrote
+    the claim makes the loser abort with an explicit conflict instead of
+    mixing reports.
+    """
+    if re.fullmatch(r"[0-9a-f]{8,64}", revision) is None:
+        raise ValueError("invalid revision for pending marker")
+    return f'<!-- mistral-review-pending:v1 {{"revision":"{revision}"}} -->'
+
+
+def parse_pending_marker(body: str) -> str | None:
+    """Return the revision claimed by *body*'s pending marker, or None."""
+    match = _PENDING_MARKER_VALUE.search(body)
+    return match.group(1) if match else None
+
+
+def superseded_marker(revisions: list[str]) -> str:
+    """Marker listing revisions the main comment has replaced (cleanup candidates)."""
+    if not revisions:
+        return ""
+    payload = json.dumps({"revisions": revisions}, separators=(",", ":"))
+    return f"<!-- mistral-review-superseded:v1 {payload} -->"
+
+
+def parse_superseded_markers(body: str) -> list[str]:
+    """Return the superseded revision list carried by *body*, or []."""
+    match = _SUPERSEDED_MARKER_VALUE.search(body)
+    if match is None:
+        return []
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return []
+    revisions = data.get("revisions") if isinstance(data, dict) else None
+    if not isinstance(revisions, list):
+        return []
+    return [item for item in revisions if isinstance(item, str)][:MAX_SUPERSEDED_REVISIONS]
+
+
+def set_pending_marker(body: str, revision: str | None) -> str:
+    """Return *body* with the pending marker set to *revision* (or removed)."""
+    stripped = _PENDING_MARKER.sub("", body)
+    if revision is None:
+        return stripped
+    return f"{stripped}\n{pending_marker(revision)}"
+
+
+def set_superseded_markers(body: str, revisions: list[str]) -> str:
+    """Return *body* with the superseded marker replaced (or removed when empty)."""
+    stripped = _SUPERSEDED_MARKER.sub("", body)
+    marker = superseded_marker(revisions[:MAX_SUPERSEDED_REVISIONS])
+    if not marker:
+        return stripped
+    return f"{stripped}\n{marker}"
+
+
+def strip_pub_markers(body: str) -> str:
+    """Return *body* without the transient pending/superseded markers.
+
+    Used for content comparisons: the visible report is identical whether or
+    not a publication is in flight or history markers are present.
+    """
+    return _SUPERSEDED_MARKER.sub("", _PENDING_MARKER.sub("", body))
+
+
 def render_incomplete_notice(failed_parts: list[int], total: int) -> str:
     """Explicit notice appended to part 1 when some parts failed to publish."""
     shown = failed_parts[:10]

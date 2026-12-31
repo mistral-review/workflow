@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import re
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ from worker.workflows.mistral_review.models import (
     ReviewStatusState,
     ReviewTarget,
 )
-from worker.workflows.mistral_review.review import render_summary
+from worker.workflows.mistral_review.review import render_summary, strip_pub_markers
 
 fetch_context_logic = activities.fetch_review_context.__original_func__
 analyze_logic = activities.analyze_review.__original_func__
@@ -161,7 +162,26 @@ class FakeSession:
         self.deleted_comment_ids = []
         self.fail_summary_parts: dict[int, tuple[str, bool]] = {}
         self.fail_main: tuple[str, bool] | None = None
+        self.gates: list[tuple[str, str, asyncio.Event]] = []
+        self.tripped: dict[tuple[str, str], asyncio.Event] = {}
+        self.ambiguous_main_commit: str | None = None  # "apply" | "noapply" (one-shot)
+        self.fail_reads_after_ambiguous = False
+        self._ambiguous_raised = False
         self.closed = False
+
+    def clear_ambiguous(self):
+        """Disarm the ambiguous-write injection and the read-back failure."""
+        self.ambiguous_main_commit = None
+        self.fail_reads_after_ambiguous = False
+        self._ambiguous_raised = False
+
+    async def _gate(self, phase, body):
+        """Pause the call when a (phase, substring) gate matches the body."""
+        for gate_phase, substring, event in self.gates:
+            if gate_phase == phase and substring in body:
+                key = (phase, substring)
+                self.tripped.setdefault(key, asyncio.Event()).set()
+                await event.wait()
 
     def _check_comment_size(self, body):
         """Simulate GitHub's 65,536-character IssueComment limit."""
@@ -169,15 +189,26 @@ class FakeSession:
             raise workflows.WorkflowError("github_http_422", non_retryable=True)
 
     def _fail_for_body(self, body):
-        """Injected publication failure for a comment body: (message, non_retryable) or None."""
-        if "<!-- mistral-review-summary:v1" in body and self.fail_main is not None:
-            return self.fail_main
+        """Injected publication failure for a comment body: (message, non_retryable) or None.
+
+        Injections are one-shot (consumed when they fire). The main-comment
+        injection only fires on the commit write (classic marker without a
+        pending claim marker), never on claim or release writes.
+        """
+        if (
+            "<!-- mistral-review-summary:v1" in body
+            and "mistral-review-pending:v1" not in body
+            and self.fail_main is not None
+        ):
+            failure = self.fail_main
+            self.fail_main = None
+            return failure
         match = re.search(
             r'mistral-review-summary-part:v1 \{"mode":"[^"]+","revision":"[0-9a-f]+","part":(\d+)',
             body,
         )
         if match:
-            failure = self.fail_summary_parts.get(int(match.group(1)))
+            failure = self.fail_summary_parts.pop(int(match.group(1)), None)
             if failure is not None:
                 return failure
         return None
@@ -188,6 +219,8 @@ class FakeSession:
         if path.endswith("/pulls/42/comments"):
             return self.review_comments
         if path.endswith("/issues/42/comments"):
+            if self.fail_reads_after_ambiguous and self._ambiguous_raised:
+                raise workflows.WorkflowError("github_http_503", non_retryable=False)
             return self.issue_comments
         if path.endswith("/pulls/42"):
             return self.pr
@@ -225,6 +258,7 @@ class FakeSession:
             }
             self.next_issue_comment_id += 1
             self.issue_comments.append(comment)
+            await self._gate("after_stage_post", body)
             return comment
         raise AssertionError(f"unexpected POST {path}")
 
@@ -237,15 +271,34 @@ class FakeSession:
         if failure is not None:
             message, non_retryable = failure
             raise workflows.WorkflowError(message, non_retryable=non_retryable)
+        is_main_commit = (
+            self.ambiguous_main_commit is not None
+            and "<!-- mistral-review-summary:v1" in body
+            and "mistral-review-pending:v1" not in body
+        )
         for comment in self.issue_comments:
             if comment["id"] == comment_id:
+                if is_main_commit:
+                    # Ambiguous write outcome: the PATCH may have applied
+                    # before the response turned invalid (one-shot).
+                    mode = self.ambiguous_main_commit
+                    self.ambiguous_main_commit = None
+                    if mode == "apply":
+                        comment["body"] = body
+                    self._ambiguous_raised = True
+                    raise workflows.WorkflowError("invalid_github_json_response", non_retryable=True)
                 comment["body"] = body
+                if "<!-- mistral-review-summary:v1" in body and "mistral-review-pending:v1" not in body:
+                    await self._gate("after_main_patch", body)
                 return comment
         raise AssertionError(f"unexpected PATCH {path}")
 
     async def delete_comment(self, repository, comment_id):
+        comment = next((c for c in self.issue_comments if c["id"] == comment_id), None)
+        if comment is not None:
+            await self._gate("before_delete", comment["body"])
         self.deleted_comment_ids.append(comment_id)
-        self.issue_comments[:] = [comment for comment in self.issue_comments if comment["id"] != comment_id]
+        self.issue_comments[:] = [c for c in self.issue_comments if c["id"] != comment_id]
 
     async def get_reactions(self, repository, comment_id, *, page):
         if page != 1:
@@ -500,6 +553,7 @@ async def test_publish_is_idempotent_and_rejects_invalid_locations(fake_session)
     )
 
     first = await publish_logic(input)
+    patches_after_first = len(fake_session.patches)
     foreign_inline = {
         "id": 999,
         "body": fake_session.review_comments[0]["body"],
@@ -522,7 +576,7 @@ async def test_publish_is_idempotent_and_rejects_invalid_locations(fake_session)
     assert len(fake_session.review_comments) == 2
     assert len(fake_session.issue_comments) == 2
     assert len(fake_session.posts) == 2
-    assert fake_session.patches == []
+    assert len(fake_session.patches) == patches_after_first  # re-publish is a no-op
     assert foreign_inline["body"] == fake_session.review_comments[0]["body"]
     assert foreign_summary["body"] == fake_session.issue_comments[0]["body"]
     inline_payload = fake_session.posts[0][1]
@@ -616,7 +670,8 @@ async def test_summary_is_updated_across_deliveries(fake_session):
     assert first.summary_status == "created"
     assert second.summary_status == "updated"
     assert len(fake_session.issue_comments) == 1
-    assert len(fake_session.patches) == 1
+    # claim + commit on the first publish, claim + commit on the update
+    assert len(fake_session.patches) == 3
 
 
 async def test_fetch_context_reports_omitted_content_even_with_patch(fake_session):
@@ -1172,6 +1227,8 @@ async def test_e2e_repeated_publish_is_idempotent(fake_session, monkeypatch):
     context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
     count = len(fake_session.issue_comments)
     assert first.summary_parts == count >= 2
+    patches_after_first = len(fake_session.patches)
+    posts_after_first = len(fake_session.posts)
 
     publication = await publish_logic(
         PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
@@ -1180,7 +1237,8 @@ async def test_e2e_repeated_publish_is_idempotent(fake_session, monkeypatch):
     assert publication.summary_status == "existing"
     assert publication.summary_parts == count
     assert len(fake_session.issue_comments) == count  # no duplicates
-    assert fake_session.patches == []  # nothing needed updating
+    assert len(fake_session.patches) == patches_after_first  # nothing needed updating
+    assert len(fake_session.posts) == posts_after_first
     assert fake_session.deleted_comment_ids == []
 
 
@@ -1433,10 +1491,10 @@ async def test_e2e_retryable_secondary_part_failure_propagates_and_cleans_stagin
         await run_review_e2e(fake_session, monkeypatch, plan, analysis)
 
     assert getattr(excinfo.value, "non_retryable", True) is False
-    # Part 2 was staged, part 3 failed: no main comment was committed and the
-    # staged part was removed, so no incomplete report is left visible.
+    # Part 2 was staged, part 3 failed: no main comment was committed; the
+    # claim comment and the staged part were both removed on abort.
     assert fake_session.issue_comments == []
-    assert len(fake_session.deleted_comment_ids) == 1
+    assert len(fake_session.deleted_comment_ids) == 2
 
 
 async def test_e2e_main_update_failure_preserves_consistent_old_report(fake_session, monkeypatch):
@@ -1489,7 +1547,10 @@ async def test_e2e_main_update_failure_preserves_consistent_old_report(fake_sess
     assert set(remaining) == old_ids  # no old comment deleted, no new comment left behind
     assert set(fake_session.deleted_comment_ids).isdisjoint(old_ids)
     for comment_id, body in remaining.items():
-        assert body == old_bodies[comment_id]  # no old comment was replaced
+        # The visible report is byte-identical; the only tolerated difference
+        # is the transient fencing markers (pending claim released, failed
+        # revision recorded as superseded) on the main comment.
+        assert strip_pub_markers(body) == strip_pub_markers(old_bodies[comment_id])
         assert new_prefix not in body  # no new-revision path leaked into the visible report
         assert "def789" not in body  # no new-revision SHA leaked either
 
@@ -1520,3 +1581,280 @@ async def test_e2e_main_update_failure_preserves_consistent_old_report(fake_sess
     assert again.summary_status == "existing"
     assert len(fake_session.issue_comments) == 2
     assert fake_session.deleted_comment_ids == deleted_before
+
+
+def _set_revision_state(session, sha, prefix, path_length=190, count=300):
+    """Point the fake PR at a new revision: new head SHA and new long paths."""
+    session.pr["head"]["sha"] = sha
+    session.pr["changed_files"] = count
+    session.files = [
+        {
+            "filename": "src/" + prefix * (path_length - 12) + f"/{index:04d}.py",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n+x",
+        }
+        for index in range(count)
+    ]
+    session.contents = {}
+
+
+async def test_e2e_concurrent_publications_conflict_explicitly(fake_session, monkeypatch):
+    """B1: the reviewer's exact interleaving — explicit conflict, never a mixed report.
+
+    A stages part 2 for revision A; B starts before A updates the main comment,
+    publishes revision B and cleans up A's staged part; A then resumes. A lost
+    the claim, so it must fail with an explicit retryable conflict — never a
+    silent success — and the visible report must stay coherent throughout.
+    """
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # existing report E
+
+    sha_a, sha_b = "a" * 40, "b" * 40
+    _set_revision_state(fake_session, sha_a, "a")
+    context_a = await fetch_context_logic(plan)
+    _set_revision_state(fake_session, sha_b, "b")
+    context_b = await fetch_context_logic(plan)
+
+    gate_a = asyncio.Event()
+    tripped_a = asyncio.Event()
+    key_a = ("after_stage_post", sha_a[:10])
+    fake_session.gates.append((key_a[0], key_a[1], gate_a))
+    fake_session.tripped[key_a] = tripped_a
+
+    task_a = asyncio.create_task(
+        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analysis))
+    )
+    try:
+        await asyncio.wait_for(tripped_a.wait(), timeout=10)  # A staged part 2, paused
+
+        # B runs to completion while A is paused between staging and commit.
+        publication_b = await publish_logic(
+            PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
+        )
+        assert publication_b.summary_status in {"created", "updated"}
+        bodies = [c["body"] for c in fake_session.issue_comments]
+        assert len(bodies) == publication_b.summary_parts
+        assert sha_b[:10] in _main_body(bodies)
+        assert all(sha_a[:10] not in body for body in bodies)  # A's staging removed; nothing mixed
+    finally:
+        gate_a.set()
+
+    # A resumes: it lost the claim, so it must fail with an explicit conflict.
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await task_a
+    assert getattr(excinfo.value, "non_retryable", True) is False
+    assert "publication_conflict" in getattr(excinfo.value, "message", str(excinfo.value))
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert sha_b[:10] in _main_body(bodies)
+    assert all(sha_a[:10] not in body for body in bodies)  # still coherent B, nothing mixed
+
+    # A's retry converges to a coherent A report (last committer wins).
+    publication_a = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analysis)
+    )
+    assert publication_a.summary_status in {"created", "updated"}
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == publication_a.summary_parts
+    assert sha_a[:10] in _main_body(bodies)
+    assert all(sha_b[:10] not in body for body in bodies)
+
+
+async def test_e2e_concurrent_same_revision_publications_are_idempotent(fake_session, monkeypatch):
+    """B1: two publishers of the same revision converge without duplicates."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # existing report E
+
+    sha = "c" * 40
+    _set_revision_state(fake_session, sha, "c")
+    context = await fetch_context_logic(plan)
+    publish_input = PublishReviewInput(plan=plan, head_sha=sha, files=context.files, analysis=analysis)
+
+    gate = asyncio.Event()
+    tripped = asyncio.Event()
+    key = ("after_stage_post", sha[:10])
+    fake_session.gates.append((key[0], key[1], gate))
+    fake_session.tripped[key] = tripped
+
+    task_a = asyncio.create_task(publish_logic(publish_input))
+    try:
+        await asyncio.wait_for(tripped.wait(), timeout=10)  # A staged part 2, paused
+        # B runs to completion with the identical revision: it reuses A's staged
+        # part (fresh re-check) instead of posting a duplicate.
+        publication_b = await publish_logic(publish_input)
+        assert publication_b.summary_status in {"created", "updated", "existing"}
+    finally:
+        gate.set()
+    publication_a = await task_a  # A withdraws: this exact revision is already published
+    assert publication_a.summary_status in {"created", "updated", "existing"}
+
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 2  # main + exactly one part 2, no duplicates
+    assert sum('"part":2' in body for body in bodies) == 1
+    assert sha[:10] in _main_body(bodies)
+
+
+async def test_e2e_post_commit_verify_catches_supersession(fake_session, monkeypatch):
+    """B1: a publisher superseded after its commit gets an explicit conflict.
+
+    B is paused right after its commit; A re-publishes and re-commits the main
+    comment; when B resumes, its post-commit verification must see the new main
+    and fail explicitly instead of returning a silent success.
+    """
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    sha_a = "d" * 40
+    _set_revision_state(fake_session, sha_a, "d")
+    context_a, analyzed_a, publication_a, _ = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication_a.summary_parts == 2
+
+    sha_b = "e" * 40
+    _set_revision_state(fake_session, sha_b, "e")
+    context_b = await fetch_context_logic(plan)
+
+    gate_b = asyncio.Event()
+    tripped_b = asyncio.Event()
+    key_b = ("after_main_patch", sha_b[:10])
+    fake_session.gates.append((key_b[0], key_b[1], gate_b))
+    fake_session.tripped[key_b] = tripped_b
+
+    task_b = asyncio.create_task(
+        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis))
+    )
+    try:
+        await asyncio.wait_for(tripped_b.wait(), timeout=10)  # B committed, paused before verify
+        # A re-publishes and re-commits the main comment while B is paused.
+        publication_a2 = await publish_logic(
+            PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analyzed_a)
+        )
+        assert publication_a2.summary_status in {"created", "updated", "existing"}
+    finally:
+        gate_b.set()
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await task_b
+    assert "publication_conflict" in getattr(excinfo.value, "message", str(excinfo.value))
+    assert getattr(excinfo.value, "non_retryable", True) is False
+
+    # A's report is intact and coherent; B never deleted A's parts.
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert sha_a[:10] in _main_body(bodies)
+    assert len(bodies) == 2
+    assert all(sha_b[:10] not in body for body in bodies)
+
+
+async def test_e2e_ambiguous_main_commit_applied_resolves_by_reread(fake_session, monkeypatch):
+    """B2: invalid JSON after an APPLIED main PATCH — re-read resolves, cleanup is safe.
+
+    The reviewer's exact reproduction: the main PATCH for the new revision
+    applies but the response is invalid. The publisher must re-read before any
+    deletion, base cleanup on that fresh state, and never leave the new main
+    paired with the old revision's part.
+    """
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E (sha abc123)
+    old_part_ids = [c["id"] for c in fake_session.issue_comments if '"part":2' in c["body"]]
+    assert len(old_part_ids) == 1
+
+    sha_c = "f" * 40
+    _set_revision_state(fake_session, sha_c, "f")
+    context_c = await fetch_context_logic(plan)
+    fake_session.ambiguous_main_commit = "apply"
+
+    publication = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
+    )
+
+    assert publication.summary_status in {"created", "updated"}
+    assert any("ambiguous" in note for note in publication.notes)
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 2  # new main + new part 2 only
+    assert sha_c[:10] in _main_body(bodies)
+    assert all("abc123" not in body for body in bodies)  # old revision fully replaced
+    assert set(old_part_ids) <= set(fake_session.deleted_comment_ids)  # deleted after fresh read
+
+
+async def test_e2e_ambiguous_main_commit_failed_reread_preserves_everything(fake_session, monkeypatch):
+    """B2: ambiguous write + failed read-back — indeterminate, preserve all, propagate."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E
+
+    sha_c = "f" * 40
+    _set_revision_state(fake_session, sha_c, "f")
+    context_c = await fetch_context_logic(plan)
+    fake_session.ambiguous_main_commit = "apply"
+    fake_session.fail_reads_after_ambiguous = True
+
+    with pytest.raises(workflows.WorkflowError):
+        await publish_logic(PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis))
+
+    # Indeterminate outcome: nothing was deleted, old and staged parts preserved.
+    assert fake_session.deleted_comment_ids == []
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 3  # main (commit applied) + old part 2 + new staged part 2
+    assert sha_c[:10] in _main_body(bodies)
+    assert any("abc123" in body for body in bodies)  # old part still visible
+    assert sum('"part":2' in body for body in bodies) == 2
+
+    # A retry heals: fast path plus fresh-read cleanup removes the stale part.
+    fake_session.clear_ambiguous()
+    healed = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
+    )
+    assert healed.summary_status == "existing"
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 2
+    assert all("abc123" not in body for body in bodies)
+
+
+async def test_e2e_ambiguous_main_commit_not_applied_aborts_cleanly(fake_session, monkeypatch):
+    """B2: ambiguous write that did NOT land — determinate abort, old report intact."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E
+
+    sha_c = "f" * 40
+    _set_revision_state(fake_session, sha_c, "f")
+    context_c = await fetch_context_logic(plan)
+    fake_session.ambiguous_main_commit = "noapply"
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis))
+    assert "invalid_github_json_response" in getattr(excinfo.value, "message", str(excinfo.value))
+
+    # The old report is still the visible one; the failed attempt is recorded
+    # as superseded on the main comment and its staged part was cleaned up.
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 2  # main + old part 2
+    main = _main_body(bodies)
+    assert "abc123" in strip_pub_markers(main)
+    assert "mistral-review-superseded:v1" in main
+    assert all(sha_c[:10] not in strip_pub_markers(body) for body in bodies)
+    assert len(fake_session.deleted_comment_ids) == 1  # the staged part
+
+    # A retry publishes the new revision cleanly.
+    fake_session.clear_ambiguous()
+    publication = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
+    )
+    assert publication.summary_status in {"created", "updated"}
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == 2
+    assert sha_c[:10] in _main_body(bodies)
+    assert all("abc123" not in body for body in bodies)

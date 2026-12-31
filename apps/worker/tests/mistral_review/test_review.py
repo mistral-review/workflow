@@ -18,7 +18,9 @@ from worker.workflows.mistral_review.review import (
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
+    parse_pending_marker,
     parse_summary_part_marker,
+    parse_superseded_markers,
     render_file_coverage,
     render_finding,
     render_incomplete_notice,
@@ -27,7 +29,10 @@ from worker.workflows.mistral_review.review import (
     render_summary,
     render_summary_parts,
     sanitize_text,
+    set_pending_marker,
+    set_superseded_markers,
     status_marker,
+    strip_pub_markers,
     summary_marker,
     summary_part_marker,
     validate_analysis,
@@ -568,3 +573,33 @@ def test_render_incomplete_notice_lists_failed_parts():
     assert "incomplete" in notice
     long_notice = render_incomplete_notice(list(range(2, 300)), 300)
     assert "and 288 more" in long_notice
+
+
+def test_pending_and_superseded_markers_roundtrip():
+    body = "report content"
+    claimed = set_pending_marker(body, "abc123def456")
+    assert parse_pending_marker(claimed) == "abc123def456"
+    assert parse_pending_marker(body) is None
+    assert set_pending_marker(claimed, None) == body
+
+    with_sup = set_superseded_markers(body, ["aaa111", "bbb222"])
+    assert parse_superseded_markers(with_sup) == ["aaa111", "bbb222"]
+    assert parse_superseded_markers(body) == []
+    assert set_superseded_markers(with_sup, []) == body
+
+    assert strip_pub_markers(claimed) == body
+    assert strip_pub_markers(with_sup) == body
+
+
+def test_pub_markers_coexist_with_part_markers():
+    part = summary_part_marker("general", "abc123def456", 1, 2)
+    combined = set_superseded_markers(set_pending_marker(part + "\n\ncontent", "abc123def456"), ["old1rev"])
+    assert parse_pending_marker(combined) == "abc123def456"
+    assert parse_superseded_markers(combined) == ["old1rev"]
+    assert parse_summary_part_marker(combined, "general") == ("abc123def456", 1)
+    assert strip_pub_markers(combined) == part + "\n\ncontent"
+    # Replacing the pending claim keeps the rest of the body intact.
+    reclaimed = set_pending_marker(combined, "fff000aaa111")
+    assert parse_pending_marker(reclaimed) == "fff000aaa111"
+    assert parse_superseded_markers(reclaimed) == ["old1rev"]
+    assert parse_summary_part_marker(reclaimed, "general") == ("abc123def456", 1)

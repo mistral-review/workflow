@@ -438,6 +438,41 @@ a deterministic first pass:
   parts are cleaned up best-effort (never parts the main comment already
   references), and the error propagates — old and new SHAs or path sets are
   never silently mixed under one visible report.
+- **Concurrent-publication fencing.** Publications for the same
+  repository+PR+mode can race (separate deliveries, separate workers), and
+  the workflow-start side lives in the `mistralai-workflows` trigger package,
+  so this repository cannot impose Temporal-side serialization; fencing is
+  done with remote GitHub state instead. A publisher first CLAIMS the main
+  comment with a `mistral-review-pending` marker naming its revision and
+  re-reads to confirm the claim (last claimant wins). A pre-commit
+  re-verification (fresh read: claim still held, all required parts present)
+  gates the commit, and a post-commit verification (fresh read: main carries
+  this exact report, all parts present) must pass before success is
+  returned. A publisher that lost the claim, was superseded, or had parts
+  removed fails with an explicit retryable `publication_conflict` — never a
+  silent success — and the activity retry policy retries it. Cleanup deletes
+  only parts a fresh read proves superseded (revision listed in the main
+  comment's `mistral-review-superseded` marker) and neither referenced by the
+  current main nor claimed as pending, re-validated immediately before each
+  delete; a re-claim removes the revision from the superseded list.
+- **Ambiguous-write resolution.** A failed write whose outcome is unknown
+  (invalid JSON response, transient HTTP status, timeout/disconnect) is
+  resolved by re-reading remote state BEFORE any deletion. If the fresh read
+  proves the write applied, publication continues (with an explicit note);
+  if it proves the write did not land, the error propagates after a
+  best-effort claim release and own-staging cleanup; if the read fails or
+  the state stays indeterminate, old and staged parts are preserved and an
+  explicit error propagates — never a silent success.
+- **Residual distributed-concurrency limitation (stated explicitly).** The
+  GitHub REST API offers no compare-and-delete, so a cleanup delete whose
+  validating read races a complete competing re-publication within a single
+  API round trip can still remove a newly referenced part after the victim
+  verified success. The window is one round trip against a multi-round-trip
+  re-publication; the next publication detects the damage (fast-path
+  mismatch re-stages the missing part) and repairs it, but a publisher that
+  already returned success is not re-notified. Fully closing this window
+  would require an external lock service or compare-and-delete support,
+  neither of which exists in the current architecture.
 - **Retryable publication failures propagate.** A retryable GitHub error
   (for example HTTP 503) on any summary part, and any failure of the main
   comment (retryable or not), propagates out of the publish activity so the

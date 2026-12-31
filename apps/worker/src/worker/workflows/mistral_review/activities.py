@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import mistralai.workflows as workflows
 from mistralai.workflows.plugins.triggers import github
@@ -38,16 +38,22 @@ from .prioritize import (
 )
 from .review import (
     MAX_COMMENT_BYTES,
+    MAX_SUPERSEDED_REVISIONS,
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
+    parse_pending_marker,
     parse_summary_part_marker,
+    parse_superseded_markers,
     render_finding,
     render_incomplete_notice,
     render_prompt,
     render_status_comment,
     render_summary_parts,
+    set_pending_marker,
+    set_superseded_markers,
     status_marker,
+    strip_pub_markers,
     summary_marker,
     validate_analysis,
 )
@@ -774,6 +780,28 @@ def _ensure_comment_size(body: str) -> None:
         raise workflows.WorkflowError("comment_too_large", non_retryable=True)
 
 
+def _is_ambiguous_write_error(error: BaseException) -> bool:
+    """True when a failed write may actually have applied (needs a re-read).
+
+    Invalid JSON responses, transient HTTP statuses (5xx/429/rate-limit) and
+    network-level errors (timeout, disconnect) can all occur after the server
+    applied the write. Definitive 4xx rejections cannot.
+    """
+    if not isinstance(error, workflows.WorkflowError):
+        return True
+    message = getattr(error, "message", str(error))
+    if message == "invalid_github_json_response":
+        return True
+    if message.startswith("github_http_"):
+        return not getattr(error, "non_retryable", True)
+    return False
+
+
+def _publication_conflict() -> workflows.WorkflowError:
+    """Explicit, retryable conflict: a concurrent publisher won the race."""
+    return workflows.WorkflowError("publication_conflict", non_retryable=False)
+
+
 async def _publish_summary_parts(
     session: GitHubSession,
     plan: ReviewPlan,
@@ -781,23 +809,34 @@ async def _publish_summary_parts(
     revision: str,
     result: PublicationResult,
 ) -> None:
-    """Publish the summary atomically as one comment or as split parts.
+    """Publish the summary with fencing, ambiguous-write resolution and safe cleanup.
 
-    Atomicity contract:
-    - Parts 2..N of the new revision are STAGED under the revision identity
-      (a deterministic content hash) without touching the previously
-      published report. Identical content maps to the same revision, so
-      retries update in place; any content change maps to a new revision, so
-      old and new parts are never overwritten into one another.
-    - The classic main marker is updated LAST, only after every required part
-      succeeded. It is the commit point: until it succeeds, the visible
-      report is the previous, consistent one.
-    - Stale parts (older revisions, larger part counts) are removed only
-      after the commit succeeded.
-    - Retryable failures and any main-comment failure propagate to the
-      activity retry policy; a failed main publication never completes
-      silently. Best-effort staging cleanup runs before propagating, and only
-      when the main comment does not already reference this revision.
+    Concurrency contract (remote-state fencing; the GitHub REST API offers no
+    compare-and-delete, so every decision is re-validated on a fresh read):
+    - A publisher first CLAIMS the main comment with a pending marker naming
+      its revision, and re-reads to confirm the claim. Last claimant wins;
+      a publisher that lost the claim aborts with an explicit retryable
+      `publication_conflict` — never a silent success.
+    - Parts 2..N are staged under the revision identity, then a pre-commit
+      re-verification (fresh read: claim still held, all required parts
+      present) gates the commit. The classic main marker is updated LAST.
+    - After the commit, a post-commit verification (fresh read: main carries
+      this exact report, all parts present) must pass before success is
+      returned. A publisher that was superseded or whose parts were removed
+      gets an explicit retryable conflict.
+    - Ambiguous write outcomes (invalid JSON, transient HTTP, network errors)
+      are resolved by re-reading remote state BEFORE any deletion. If the
+      read fails or stays indeterminate, old and staged parts are preserved
+      and an explicit error propagates — never a silent success.
+    - Cleanup deletes only parts a fresh read proves superseded (revision
+      listed in the main comment's superseded marker) and neither referenced
+      by the current main nor claimed as pending, re-validated immediately
+      before each delete. Residual limitation (documented in
+      docs/release-contract.md): a delete validated by a read that races a
+      complete concurrent re-publication within one round trip can still
+      remove a newly referenced part; the next publication detects and
+      repairs this (fast-path mismatch re-stages), but a publisher that
+      already returned success is not re-notified.
     - A nonretryable secondary-part failure still commits the main comment
       with an explicit incomplete notice (summary_status="partial").
     """
@@ -805,142 +844,282 @@ async def _publish_summary_parts(
     config = plan.config
     repo_path = repository_path(target.repository)
     comments_path = f"/repos/{repo_path}/issues/{target.pr_number}/comments"
+    mode = target.mode
     total = len(parts)
-    marker = summary_marker(target.mode)
+    marker = summary_marker(mode)
 
-    existing = await _list_comments(session, comments_path)
-    existing = [comment for comment in existing if _is_bot_comment(comment, config)]
-    main = next((comment for comment in existing if marker in _string(comment, "body")), None)
-    part_comments: dict[int, dict[str, Any]] = {}  # current revision only
-    stale_candidates: list[dict[str, Any]] = []  # other revisions
-    for comment in existing:
-        if comment is main:
-            continue
-        parsed = parse_summary_part_marker(_string(comment, "body"), target.mode)
-        if parsed is None:
-            continue
-        part_revision, index = parsed
-        if part_revision == revision:
-            if index not in part_comments:
-                part_comments[index] = comment
-        else:
-            stale_candidates.append(comment)
-
-    targets: dict[int, dict[str, Any] | None] = {}
-    for index in range(1, total + 1):
-        targets[index] = (main or part_comments.get(1)) if index == 1 else part_comments.get(index)
-
-    failures: list[int] = []  # nonretryable secondary-part failures
-    outcomes: dict[int, Literal["created", "updated", "existing"]] = {}
-
-    async def post_part(index: int, body: str, *, required: bool) -> None:
-        """Post one part.
-
-        Retryable errors always propagate so the activity retry policy can
-        retry; nonretryable errors propagate too when the part is required
-        (the main comment), and are recorded as an explicit partial failure
-        otherwise.
-        """
-        _ensure_comment_size(body)
-        current = targets[index]
-        try:
-            if current is None:
-                created = await session.post_json(comments_path, {"body": body})
-                outcomes[index] = "created"
-                if index > 1 and isinstance(created, dict):
-                    # Register freshly staged parts so a later failure in this
-                    # same call can clean them up, and so the post-commit stale
-                    # sweep does not mistake them for orphans.
-                    part_comments[index] = created
-                    targets[index] = created
-                return
-            comment_id = current.get("id")
-            if not isinstance(comment_id, int):
-                raise workflows.WorkflowError("github_comment_id_missing", non_retryable=True)
-            if _string(current, "body") == body:
-                outcomes[index] = "existing"
-                return
-            await session.patch_json(
-                f"/repos/{repo_path}/issues/comments/{comment_id}",
-                {"body": body},
-            )
-            outcomes[index] = "updated"
-        except workflows.WorkflowError as error:
-            if required or not getattr(error, "non_retryable", False):
-                raise
-            message = getattr(error, "message", str(error))
-            failures.append(index)
-            if len(result.notes) < 50:
-                result.notes.append(
-                    f"Summary part {index}/{total} could not be published ({message}); the report is incomplete."
-                )
-
-    async def cleanup_staging() -> None:
-        """Best-effort removal of uncommitted staging parts.
-
-        Never touches parts the visible main comment already references (a
-        committed report), so a failure can never damage a consistent report.
-        """
-        main_revision: str | None = None
-        if main is not None:
-            parsed_main = parse_summary_part_marker(_string(main, "body"), target.mode)
-            if parsed_main is not None:
-                main_revision = parsed_main[0]
-        if main_revision == revision:
-            return
-        for comment in part_comments.values():
-            comment_id = comment.get("id")
-            if not isinstance(comment_id, int):
+    def parse_state(comments: list[dict[str, Any]]) -> dict[str, Any]:
+        bot = [comment for comment in comments if _is_bot_comment(comment, config)]
+        mains = [comment for comment in bot if marker in _string(comment, "body")]
+        main = mains[0] if mains else None
+        main_body = _string(main, "body") if main is not None else ""
+        parsed_main = parse_summary_part_marker(main_body, mode) if main is not None else None
+        part_list: list[tuple[str, int, dict[str, Any]]] = []
+        for comment in bot:
+            if main is not None and comment.get("id") == main.get("id"):
                 continue
+            parsed = parse_summary_part_marker(_string(comment, "body"), mode)
+            if parsed is not None:
+                part_list.append((parsed[0], parsed[1], comment))
+        parts_map: dict[tuple[str, int], dict[str, Any]] = {}
+        for rev, index, comment in part_list:
+            parts_map.setdefault((rev, index), comment)
+        return {
+            "main": main,
+            "main_count": len(mains),
+            "main_revision": parsed_main[0] if parsed_main else None,
+            "pending": parse_pending_marker(main_body) if main is not None else None,
+            "superseded": parse_superseded_markers(main_body) if main is not None else [],
+            "parts": parts_map,
+            "part_list": part_list,
+        }
+
+    async def read_state() -> dict[str, Any]:
+        return parse_state(await _list_comments(session, comments_path))
+
+    async def try_read_state() -> dict[str, Any] | None:
+        """Read state, returning None when the read fails (indeterminate)."""
+        try:
+            return await read_state()
+        except Exception:  # noqa: BLE001 - any read failure means indeterminate
+            return None
+
+    def main_matches(state: dict[str, Any], body: str) -> bool:
+        main = state["main"]
+        if main is None:
+            return False
+        return strip_pub_markers(_string(main, "body")) == strip_pub_markers(body)
+
+    def missing_parts(state: dict[str, Any], skip: list[int]) -> list[int]:
+        missing = []
+        for index in range(2, total + 1):
+            if index in skip:
+                continue
+            comment = state["parts"].get((revision, index))
+            if comment is None or _string(comment, "body") != parts[index - 1]:
+                missing.append(index)
+        return missing
+
+    def note(message: str) -> None:
+        if len(result.notes) < 50:
+            result.notes.append(message)
+
+    async def cleanup_stale() -> None:
+        """Best-effort removal of parts a fresh read proves superseded.
+
+        Re-validated immediately before each delete; never touches the main
+        comment, the currently referenced revision, or a pending claim.
+        """
+        deleted: set[int] = set()
+        while True:
+            try:
+                fresh = await read_state()
+            except Exception as error:  # noqa: BLE001 - best-effort hygiene after commit
+                note(f"Summary cleanup read failed ({getattr(error, 'message', str(error))}); stale parts may remain.")
+                return
+            candidate: dict[str, Any] | None = None
+            main_id = fresh["main"].get("id") if fresh["main"] is not None else None
+            for rev, index, comment in fresh["part_list"]:
+                comment_id = comment.get("id")
+                if not isinstance(comment_id, int) or comment_id in deleted or comment_id == main_id:
+                    continue
+                if rev == revision:
+                    # Own duplicates from a create race: keep the canonical body.
+                    if index > total or _string(comment, "body") != parts[index - 1]:
+                        candidate = comment
+                        break
+                    continue
+                if rev in fresh["superseded"] and rev != fresh["main_revision"] and rev != fresh["pending"]:
+                    candidate = comment
+                    break
+            if candidate is None:
+                return
+            comment_id = candidate.get("id")
             try:
                 await session.delete_comment(target.repository, comment_id)
-            except workflows.WorkflowError as error:
-                message = getattr(error, "message", str(error))
-                if len(result.notes) < 50:
-                    result.notes.append(f"Staging part cleanup failed ({message}).")
+                deleted.add(comment_id)
+            except Exception as error:  # noqa: BLE001 - best-effort hygiene after commit
+                note(f"Stale summary part could not be deleted ({getattr(error, 'message', str(error))}).")
+                deleted.add(comment_id)
 
-    # Stage parts 2..N under the new revision identity; the old report and its
-    # main comment are left untouched until the commit below.
-    for index in range(2, total + 1):
+    state = await read_state()
+    if state["main_count"] > 1:
+        raise _publication_conflict()
+    main_existed = state["main"] is not None
+
+    # Fast path: this exact revision is already fully published -> no-op.
+    if main_matches(state, parts[0]) and not missing_parts(state, []):
+        await cleanup_stale()
+        result.summary_status = "existing"
+        result.summary_parts = total
+        return
+
+    failures: list[int] = []  # nonretryable secondary-part failures
+    created_main_id: int | None = None
+    commit_done = False
+
+    async def abort(error: BaseException) -> None:
+        """Best-effort claim release and own-staging cleanup, then re-raise.
+
+        Every deletion is gated behind a successful fresh read; when the
+        state cannot be determined, everything is preserved and the original
+        error propagates (indeterminate outcome, never silent).
+        """
+        fresh = await try_read_state()
+        if fresh is None:
+            raise error
         try:
-            await post_part(index, parts[index - 1], required=False)
-        except workflows.WorkflowError:
-            await cleanup_staging()
-            raise
+            if fresh["pending"] == revision and fresh["main"] is not None:
+                main_id = fresh["main"].get("id")
+                if created_main_id is not None and main_id == created_main_id and not commit_done:
+                    await session.delete_comment(target.repository, main_id)
+                else:
+                    released = set_pending_marker(_string(fresh["main"], "body"), None)
+                    released = set_superseded_markers(
+                        released,
+                        sorted(set(fresh["superseded"]) | {revision})[:MAX_SUPERSEDED_REVISIONS],
+                    )
+                    if released != _string(fresh["main"], "body"):
+                        _ensure_comment_size(released)
+                        await session.patch_json(
+                            f"/repos/{repo_path}/issues/comments/{main_id}",
+                            {"body": released},
+                        )
+                fresh = await read_state()
+            if fresh["main_revision"] != revision and fresh["pending"] != revision:
+                for (rev, _index), comment in list(fresh["parts"].items()):
+                    if rev != revision:
+                        continue
+                    comment_id = comment.get("id")
+                    if isinstance(comment_id, int):
+                        await session.delete_comment(target.repository, comment_id)
+        except Exception:  # noqa: BLE001 - best-effort only; the original error propagates
+            pass
+        raise error
 
-    # Commit: update the classic main marker LAST, only after every required
-    # part succeeded. Any main failure propagates (retryable ones reach the
-    # activity retry policy) and preserves the previous consistent report.
+    # --- Claim: fence this publication on the main comment ---
+    base_body = (
+        _string(state["main"], "body")
+        if state["main"] is not None
+        else f"{marker}\n\n*(Review publication in progress…)*"
+    )
+    claim_body = set_superseded_markers(
+        set_pending_marker(base_body, revision),
+        [rev for rev in state["superseded"] if rev != revision],
+    )
+    _ensure_comment_size(claim_body)
+    try:
+        if state["main"] is None:
+            created = await session.post_json(comments_path, {"body": claim_body})
+            if isinstance(created, dict) and isinstance(created.get("id"), int):
+                created_main_id = created["id"]
+        else:
+            main_id = state["main"].get("id")
+            if not isinstance(main_id, int):
+                raise workflows.WorkflowError("github_comment_id_missing", non_retryable=True)
+            if _string(state["main"], "body") != claim_body:
+                await session.patch_json(f"/repos/{repo_path}/issues/comments/{main_id}", {"body": claim_body})
+    except Exception as error:  # noqa: BLE001 - classified below (ambiguous vs definitive)
+        if not _is_ambiguous_write_error(error):
+            await abort(error)
+        fresh = await try_read_state()
+        if fresh is None:
+            raise error  # indeterminate: preserve everything, propagate
+        if fresh["pending"] != revision:
+            await abort(error)  # determinate: the claim did not land
+    fresh = await read_state()
+    if fresh["main_count"] > 1 or fresh["pending"] != revision:
+        raise _publication_conflict()
+
+    # --- Stage parts 2..N under this revision ---
+    for index in range(2, total + 1):
+        body = parts[index - 1]
+        _ensure_comment_size(body)
+        try:
+            fresh = await read_state()  # fresh re-check narrows duplicate-create races
+            existing = fresh["parts"].get((revision, index))
+            if existing is not None and _string(existing, "body") == body:
+                continue
+            if existing is not None:
+                comment_id = existing.get("id")
+                if not isinstance(comment_id, int):
+                    raise workflows.WorkflowError("github_comment_id_missing", non_retryable=True)
+                await session.patch_json(f"/repos/{repo_path}/issues/comments/{comment_id}", {"body": body})
+            else:
+                await session.post_json(comments_path, {"body": body})
+        except Exception as error:  # noqa: BLE001 - classified below (ambiguous vs definitive)
+            if _is_ambiguous_write_error(error):
+                fresh = await try_read_state()
+                if fresh is None:
+                    raise error  # indeterminate: preserve everything, propagate
+                current = fresh["parts"].get((revision, index))
+                if current is not None and _string(current, "body") == body:
+                    continue  # the write actually landed
+                await abort(error)  # determinate: the write did not land
+            if isinstance(error, workflows.WorkflowError) and getattr(error, "non_retryable", False):
+                failures.append(index)
+                note(
+                    f"Summary part {index}/{total} could not be published "
+                    f"({getattr(error, 'message', str(error))}); the report is incomplete."
+                )
+                continue
+            await abort(error)
+
+    # --- Pre-commit re-verification (fresh read) ---
+    fresh = await read_state()
+    if fresh["main_count"] > 1:
+        raise _publication_conflict()
+    if main_matches(fresh, parts[0]) and not missing_parts(fresh, failures):
+        # A concurrent publisher already published this exact revision.
+        await cleanup_stale()
+        result.summary_status = "existing" if main_existed else "created"
+        result.summary_parts = total
+        return
+    if fresh["pending"] != revision or missing_parts(fresh, failures):
+        raise _publication_conflict()
+
+    # --- Commit: update the classic main marker LAST ---
     first_body = parts[0]
     if failures:
         first_body = first_body + "\n\n" + render_incomplete_notice(failures, total)
+    superseded = list(fresh["superseded"])
+    for rev in (fresh["main_revision"], state["pending"]):
+        if rev and rev != revision and rev not in superseded:
+            superseded.append(rev)
+    commit_body = set_superseded_markers(first_body, superseded[:MAX_SUPERSEDED_REVISIONS])
+    _ensure_comment_size(commit_body)
+    main_id = fresh["main"].get("id") if fresh["main"] is not None else None
+    if not isinstance(main_id, int):
+        raise workflows.WorkflowError("github_comment_id_missing", non_retryable=True)
     try:
-        await post_part(1, first_body, required=True)
-    except workflows.WorkflowError:
-        await cleanup_staging()
-        raise
+        if _string(fresh["main"], "body") != commit_body:
+            await session.patch_json(f"/repos/{repo_path}/issues/comments/{main_id}", {"body": commit_body})
+        commit_done = True
+    except Exception as error:  # noqa: BLE001 - classified below (ambiguous vs definitive)
+        if not _is_ambiguous_write_error(error):
+            await abort(error)
+        after = await try_read_state()
+        if after is None:
+            raise error  # indeterminate: preserve everything, propagate
+        if not (main_matches(after, commit_body) and not missing_parts(after, failures)):
+            await abort(error)  # determinate: the commit did not land
+        note(
+            "Main comment write returned an ambiguous response "
+            f"({getattr(error, 'message', str(error))}); a fresh read confirmed the report was published."
+        )
 
-    # Commit succeeded: remove stale parts from older revisions, larger part
-    # counts, or orphaned duplicates — never the main comment itself.
-    targeted = {id(comment) for comment in targets.values() if comment is not None}
-    stale = list(stale_candidates)
-    stale.extend(comment for index, comment in part_comments.items() if index > total or id(comment) not in targeted)
-    for comment in stale:
-        comment_id = comment.get("id")
-        if not isinstance(comment_id, int):
-            continue
-        try:
-            await session.delete_comment(target.repository, comment_id)
-        except workflows.WorkflowError as error:
-            message = getattr(error, "message", str(error))
-            if len(result.notes) < 50:
-                result.notes.append(f"Stale summary part could not be deleted ({message}).")
+    # --- Post-commit verification (fresh read) ---
+    after = await read_state()
+    if after["main_count"] > 1 or not main_matches(after, commit_body) or missing_parts(after, failures):
+        raise _publication_conflict()
 
+    await cleanup_stale()
     if failures:
         result.summary_status = "partial"
+    elif not main_existed:
+        result.summary_status = "created"
     else:
-        outcome = outcomes.get(1)
-        result.summary_status = outcome if outcome is not None else "created"
+        result.summary_status = "updated"
     result.summary_parts = total
 
 
