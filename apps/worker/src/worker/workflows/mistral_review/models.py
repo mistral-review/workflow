@@ -5,9 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 ReviewMode = Literal["general", "security"]
 ReviewPriority = Literal["P0", "P1", "P2", "P3"]
 ReviewSeverity = Literal["critical", "high", "medium", "low"]
-ReviewReasoningEffort = Literal[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max"
-]
+ReviewReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 ReviewStatus = Literal["starting", "running", "completed", "failed"]
 
 

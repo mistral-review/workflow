@@ -55,6 +55,10 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          # The tag verification below reaches origin over anonymous HTTPS
+          # (the repository is public; git ls-remote/fetch verified without
+          # credentials), so the token need not persist into later steps.
+          persist-credentials: false
 
       - name: Verify release tag on main
         id: tag

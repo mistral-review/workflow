@@ -131,9 +131,7 @@ class ReleaseError(Exception):
 
 def _validate_version(version: str) -> str:
     if not VERSION_PATTERN.fullmatch(version):
-        raise ReleaseError(
-            f"invalid version {version!r} (expected X.Y.Z, e.g. 0.1.0)"
-        )
+        raise ReleaseError(f"invalid version {version!r} (expected X.Y.Z, e.g. 0.1.0)")
     return version
 
 
@@ -207,9 +205,7 @@ def _scan_content(rel: PurePosixPath, data: bytes) -> None:
         raise ReleaseError(f"non-UTF-8 file in archive: {rel}") from None
     for pattern in SECRET_PATTERNS:
         if pattern.search(text):
-            raise ReleaseError(
-                f"secret-like material detected in {rel} (pattern: {pattern.pattern!r})"
-            )
+            raise ReleaseError(f"secret-like material detected in {rel} (pattern: {pattern.pattern!r})")
 
 
 def _validate_manifest(data: bytes) -> None:
@@ -220,9 +216,7 @@ def _validate_manifest(data: bytes) -> None:
     if not isinstance(manifest, dict):
         raise ReleaseError(f"{MANIFEST_FILE} must be a JSON object")
     if manifest.get("kind") != "app":
-        raise ReleaseError(
-            f'{MANIFEST_FILE} "kind" must be "app", got {manifest.get("kind")!r}'
-        )
+        raise ReleaseError(f'{MANIFEST_FILE} "kind" must be "app", got {manifest.get("kind")!r}')
     if "deployment" in manifest:
         raise ReleaseError(
             f'{MANIFEST_FILE} contains a "deployment" key; '
@@ -290,14 +284,10 @@ def verify_archive(archive_path: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as tar:
         for member in tar:
             member_name = member.name
-            if member_name.startswith("/") or ".." in PurePosixPath(
-                member_name
-            ).parts:
+            if member_name.startswith("/") or ".." in PurePosixPath(member_name).parts:
                 raise ReleaseError(f"unsafe path in archive: {member_name!r}")
             if not member.isfile():
-                raise ReleaseError(
-                    f"non-regular entry in archive: {member_name!r}"
-                )
+                raise ReleaseError(f"non-regular entry in archive: {member_name!r}")
             if member_name in seen:
                 raise ReleaseError(f"duplicate entry in archive: {member_name!r}")
             seen.add(member_name)
@@ -323,8 +313,8 @@ def verify_archive(archive_path: Path) -> None:
     checksums_path = archive_path.parent / CHECKSUMS_FILE
     if checksums_path.is_file():
         expected_line = None
-        for line in checksums_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for raw_line in checksums_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
             fields = line.split()
@@ -332,14 +322,10 @@ def verify_archive(archive_path: Path) -> None:
                 expected_line = fields[0].lower()
                 break
         if expected_line is None:
-            raise ReleaseError(
-                f"{CHECKSUMS_FILE} has no entry for {name}"
-            )
+            raise ReleaseError(f"{CHECKSUMS_FILE} has no entry for {name}")
         actual = hashlib.sha256(archive_path.read_bytes()).hexdigest()
         if actual != expected_line:
-            raise ReleaseError(
-                f"SHA256 mismatch for {name}: expected {expected_line}, got {actual}"
-            )
+            raise ReleaseError(f"SHA256 mismatch for {name}: expected {expected_line}, got {actual}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -357,9 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "create":
-            archive = create_archive(
-                Path(args.source), Path(args.out), args.version
-            )
+            archive = create_archive(Path(args.source), Path(args.out), args.version)
             checksums = archive.parent / CHECKSUMS_FILE
             print(f"created {archive}")
             print(f"created {checksums}")

@@ -99,6 +99,15 @@ Then:
 bun run install-all   # Install both workspaces
 bun run check         # Typecheck + test everything
 bun run lock          # Refresh uv.lock
+
+# Lint, formatting and type checks (the same commands CI enforces):
+bash tools/uv.sh run --no-sync ruff check .          # Ruff lint
+bash tools/uv.sh run --no-sync ruff format --check . # Ruff formatting
+bash tools/uv.sh run --no-sync ty check --project apps/worker apps/worker/src # ty type check
+shellcheck tools/*.sh tests/regression/*.sh          # ShellCheck
+actionlint .github/workflows/*.yml                   # workflow lint
+zizmor --min-severity medium .github/workflows/      # workflow security
+WORKER_COVERAGE=1 bash tools/run-worker-tests.sh     # tests + coverage gate
 ```
 
 ### Creating a release archive

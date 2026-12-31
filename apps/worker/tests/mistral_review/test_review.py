@@ -285,10 +285,7 @@ def test_summary_leads_with_verdict_findings_and_commit():
     body = render_summary(status_plan(), STATUS_SHA, analysis([finding()]), [])
 
     assert body.startswith(summary_marker("general"))
-    assert (
-        "**Verdict: CHANGES REQUESTED** | **Findings: 1** | "
-        "**Commit:** `a36b3f6c13`"
-    ) in body
+    assert ("**Verdict: CHANGES REQUESTED** | **Findings: 1** | **Commit:** `a36b3f6c13`") in body
     assert body.index("**Verdict:") < body.index("<details>")
     assert "<summary>Analysis and coverage details</summary>" in body
     assert "- [P1] `src/app.py:12` Handle empty input" in body
@@ -305,10 +302,7 @@ def test_summary_ok_flags_coverage_and_sanitizes_details():
     body = render_summary(status_plan(), STATUS_SHA, result, ["Validation <note>"])
 
     assert "**Verdict: OK** | **Findings: 0**" in body
-    assert (
-        "> **Coverage limited:** Changed-file limit &lt;reached&gt; "
-        "continued @\u200balice"
-    ) in body
+    assert ("> **Coverage limited:** Changed-file limit &lt;reached&gt; continued @\u200balice") in body
     assert body.index("> **Coverage limited:**") < body.index("<details>")
     assert "No major issues found" not in body
     assert "<reached>" not in body

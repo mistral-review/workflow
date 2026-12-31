@@ -25,9 +25,13 @@ dependencies = [
 # workspace secrets, SDK telemetry and payload encryption off, and `RUN_PG_CONTRACT` empty so no
 # `*_pg.py` suite reaches `DATABASE_URL` without the throwaway database `testing` gives it
 # (`testing:test` runs those suites). `tools/uv.sh` already drops `AGENT`.
+# pytest-cov backs the opt-in coverage gate in `tools/run-worker-tests.sh`
+# (WORKER_COVERAGE=1, set by CI only): without `--cov` flags the plugin is inert,
+# so the release workflow's plain run is unaffected.
 dev = [
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
+    "pytest-cov>=7.1.0",
     "ty>=0.0.86",
 ]
 

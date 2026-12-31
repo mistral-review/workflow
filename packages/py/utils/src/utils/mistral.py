@@ -18,13 +18,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
-from env.mistral import env
 from mistralai.client import Mistral
 from mistralai.client.types import UNSET, OptionalNullable
 from mistralai.client.utils.retries import RetryConfig
 from mistralai.extra.observability import configure_telemetry
 from mistralai_capabilities.core import inference_metrics
 from mistralai_capabilities.core.tracing import SDK_TELEMETRY
+
+from env.mistral import env
 
 # The public API, where the SDK goes when ``MISTRAL_BASE_URL`` is unset.
 _PUBLIC_API = "https://api.mistral.ai"
@@ -61,7 +62,7 @@ def install_caller_credentials(provider: CallerCredentialProvider | None) -> Non
 
     A host able to act for callers installs one during application setup. ``None`` removes it.
     """
-    global _provider
+    global _provider  # noqa: PLW0603 - deliberate module singleton, set and cleared through this install API
     _provider = provider
 
 

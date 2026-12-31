@@ -35,7 +35,7 @@ def configure_telemetry(
     Answers ``False`` rather than raising when there is no API key: a deployment without one
     is un-instrumented, not broken, and every emitter below is inert in that state.
     """
-    global _provider
+    global _provider  # noqa: PLW0603 - deliberate module singleton holding the installed exporter
     if _provider is not None:
         return True
     if not api_key:
@@ -54,7 +54,7 @@ def configure_telemetry(
 
 def shutdown_telemetry() -> None:
     """Flush what is queued, bounded by the configured export timeout."""
-    global _provider
+    global _provider  # noqa: PLW0603 - deliberate module singleton, cleared on shutdown
     if _provider is None:
         return
     _provider.shutdown()

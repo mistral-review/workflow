@@ -228,9 +228,7 @@ class TestCollectFiles(unittest.TestCase):
     def test_license_and_notice_are_whitelisted_when_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = build_source_tree(Path(tmp))
-            (src / "LICENSE").write_text(
-                "Apache License\nVersion 2.0, January 2004\n", encoding="utf-8"
-            )
+            (src / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\n", encoding="utf-8")
             (src / "NOTICE").write_text("Attribution notices\n", encoding="utf-8")
             files = {rel.as_posix() for rel in release.collect_files(src)}
             self.assertIn("LICENSE", files)
@@ -278,9 +276,7 @@ class TestSecretScanning(unittest.TestCase):
             )
 
     def test_clean_content_passes(self) -> None:
-        release._scan_content(
-            release.PurePosixPath("README.md"), b"# Clean documentation\n"
-        )
+        release._scan_content(release.PurePosixPath("README.md"), b"# Clean documentation\n")
 
 
 class TestCreateArchive(unittest.TestCase):
@@ -300,9 +296,7 @@ class TestCreateArchive(unittest.TestCase):
             line = checksums.read_text(encoding="utf-8").strip()
             digest, _, name = line.partition("  ")
             self.assertEqual(name, "mistral-review-workflow_0.1.0.tar.gz")
-            self.assertEqual(
-                digest, hashlib.sha256(archive.read_bytes()).hexdigest()
-            )
+            self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
 
     def test_archive_has_manifest_at_root_no_wrapping_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,9 +315,7 @@ class TestCreateArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             src = build_source_tree(tmp_path)
-            (src / "LICENSE").write_text(
-                "Apache License\nVersion 2.0, January 2004\n", encoding="utf-8"
-            )
+            (src / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\n", encoding="utf-8")
             archive = release.create_archive(src, tmp_path / "dist", "0.1.0")
             with tarfile.open(archive, "r:gz") as tar:
                 names = tar.getnames()
@@ -362,9 +354,7 @@ class TestCreateArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             src = build_source_tree(tmp_path)
-            (src / "prompts/review.md").write_text(
-                "-----BEGIN RSA PRIVATE KEY-----\n", encoding="utf-8"
-            )
+            (src / "prompts/review.md").write_text("-----BEGIN RSA PRIVATE KEY-----\n", encoding="utf-8")
             with self.assertRaises(release.ReleaseError):
                 release.create_archive(src, tmp_path / "dist", "0.1.0")
 
@@ -375,9 +365,7 @@ class TestCreateArchive(unittest.TestCase):
             out = tmp_path / "dist"
             for version in ("0.1.0", "0.2.0", "1.0.0"):
                 archive = release.create_archive(src, out, version)
-                self.assertEqual(
-                    archive.name, f"mistral-review-workflow_{version}.tar.gz"
-                )
+                self.assertEqual(archive.name, f"mistral-review-workflow_{version}.tar.gz")
 
 
 class TestVerifyArchive(unittest.TestCase):
@@ -396,9 +384,7 @@ class TestVerifyArchive(unittest.TestCase):
             out = tmp_path / "dist"
             archive = release.create_archive(src, out, "0.1.0")
             # Tamper: rewrite the checksums file with a wrong digest.
-            (out / "checksums.txt").write_text(
-                f"{'0' * 64}  {archive.name}\n", encoding="utf-8"
-            )
+            (out / "checksums.txt").write_text(f"{'0' * 64}  {archive.name}\n", encoding="utf-8")
             with self.assertRaises(release.ReleaseError, msg="SHA256 mismatch"):
                 release.verify_archive(archive)
 
@@ -461,6 +447,7 @@ class TestCli(unittest.TestCase):
             cwd=cwd,
             capture_output=True,
             text=True,
+            check=False,
         )
 
     def test_cli_create_and_verify(self) -> None:
@@ -470,7 +457,13 @@ class TestCli(unittest.TestCase):
             out = tmp_path / "dist"
 
             result = self._run(
-                "create", "--source", str(src), "--out", str(out), "--version", "0.1.0",
+                "create",
+                "--source",
+                str(src),
+                "--out",
+                str(out),
+                "--version",
+                "0.1.0",
                 cwd=tmp_path,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -485,8 +478,13 @@ class TestCli(unittest.TestCase):
             tmp_path = Path(tmp)
             src = build_source_tree(tmp_path)
             result = self._run(
-                "create", "--source", str(src), "--out", str(tmp_path / "dist"),
-                "--version", "bad",
+                "create",
+                "--source",
+                str(src),
+                "--out",
+                str(tmp_path / "dist"),
+                "--version",
+                "bad",
                 cwd=tmp_path,
             )
             self.assertNotEqual(result.returncode, 0)

@@ -86,9 +86,7 @@ def test_pull_request_is_opt_in():
         trigger_events="issue_comment,pull_request",
         trigger_actions="created,opened,reopened,synchronize",
     )
-    decision = evaluate_github_payload(
-        headers("pull_request"), pull_request_payload("opened"), config
-    )
+    decision = evaluate_github_payload(headers("pull_request"), pull_request_payload("opened"), config)
     assert decision.status == "ready"
 
 

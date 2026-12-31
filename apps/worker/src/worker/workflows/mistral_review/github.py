@@ -29,10 +29,10 @@ def _retry_after(response: Any) -> timedelta | None:
         return None
     try:
         return max(timedelta(seconds=int(value)), timedelta(0))
-    except (TypeError, ValueError, OverflowError):
+    except TypeError, ValueError, OverflowError:
         try:
             delay = parsedate_to_datetime(value) - datetime.now(UTC)
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             return None
         return max(delay, timedelta(0))
 
@@ -42,10 +42,7 @@ def _require_status(response: Any, expected: tuple[int, ...]) -> None:
         return
     retryable = response.status_code in _TRANSIENT_STATUSES or (
         response.status_code == 403
-        and (
-            response.headers.get("x-ratelimit-remaining") == "0"
-            or response.headers.get("Retry-After") is not None
-        )
+        and (response.headers.get("x-ratelimit-remaining") == "0" or response.headers.get("Retry-After") is not None)
     )
     raise workflows.WorkflowError(
         f"github_http_{response.status_code}",
@@ -57,7 +54,7 @@ def _require_status(response: Any, expected: tuple[int, ...]) -> None:
 def _json_response(response: Any) -> Any:
     try:
         return response.json()
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         raise workflows.WorkflowError(
             "invalid_github_json_response",
             non_retryable=True,
@@ -107,7 +104,7 @@ class GitHubSession:
                 private_key,
                 algorithm="RS256",
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - any JWT encoding failure maps to the same non-retryable error
             raise workflows.WorkflowError(
                 "github_app_jwt_failed",
                 non_retryable=True,
@@ -251,7 +248,7 @@ def decode_github_content(payload: Any, max_chars: int) -> tuple[str, bool] | No
         return None
     try:
         raw = base64.b64decode(compact, validate=True)
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return None
     if len(raw) > max_bytes or b"\x00" in raw:
         return None

@@ -44,10 +44,7 @@ def finding_location_error(finding: ReviewFinding, files: list[ChangedFile]) -> 
         return "file content was not included in the model context"
     if file.status == "removed":
         return "removed files have no RIGHT diff lines"
-    if not any(
-        line_range.start <= finding.line <= line_range.end
-        for line_range in file.new_line_ranges
-    ):
+    if not any(line_range.start <= finding.line <= line_range.end for line_range in file.new_line_ranges):
         return "line is outside the provided RIGHT diff ranges"
     return None
 
@@ -64,9 +61,7 @@ def validate_analysis(
     for finding in analysis.findings:
         location_error = finding_location_error(finding, files)
         if location_error is not None:
-            notes.append(
-                f"Rejected finding at {finding.path}:{finding.line}: {location_error}."
-            )
+            notes.append(f"Rejected finding at {finding.path}:{finding.line}: {location_error}.")
             continue
         key = (finding.path, finding.line, finding.title.strip().casefold())
         if key in seen:
@@ -197,21 +192,10 @@ def render_status_comment(
     else:
         kind_emoji, kind_label = "📝", "Code Review"
     short_sha = _inline_code(head_sha[:7], 7) or "pending"
-    timestamp = (
-        now.astimezone(UTC)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    timestamp = now.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     author = " ".join(sanitize_text(target.trigger_author, 200).split())
-    trigger = (
-        f"Comment by @{author}"
-        if target.event_name == "issue_comment"
-        else f"Pull request by @{author}"
-    )
-    bot = " ".join(
-        sanitize_text(bot_name(plan.config.github_app_bot_login), 200).split()
-    )
+    trigger = f"Comment by @{author}" if target.event_name == "issue_comment" else f"Pull request by @{author}"
+    bot = " ".join(sanitize_text(bot_name(plan.config.github_app_bot_login), 200).split())
     error_text = " ".join(sanitize_text(error, 500).split())
     lines = [
         "<!-- mistral-review-pull-request-review-summary -->",
@@ -226,7 +210,7 @@ def render_status_comment(
         "| Review | Status | Commit | Review trigger |",
         "| --- | --- | --- | --- |",
         f"| {kind_emoji} **{kind_label}** | {emoji} **{label}** "
-        f"<relative-time datetime=\"{timestamp}\">{timestamp}</relative-time> "
+        f'<relative-time datetime="{timestamp}">{timestamp}</relative-time> '
         f"| `{short_sha}` | {trigger} |",
     ]
     if error_text:
@@ -299,16 +283,13 @@ def render_summary(
         "",
         f"### Mistral {label}",
         "",
-        f"**Verdict: {verdict}** | **Findings: {len(analysis.findings)}** "
-        f"| **Commit:** `{short_sha}`",
+        f"**Verdict: {verdict}** | **Findings: {len(analysis.findings)}** | **Commit:** `{short_sha}`",
     ]
 
     coverage_limits = list(analysis.coverage_limits)
     limits = coverage_limits + list(notes)
     if coverage_limits:
-        first_limit = " ".join(
-            sanitize_text(coverage_limits[0], 1_000).split()
-        )
+        first_limit = " ".join(sanitize_text(coverage_limits[0], 1_000).split())
         lines.extend(
             [
                 "",

@@ -111,7 +111,7 @@ class _Workspace:
         """The value of each of ``names`` that the workspace holds, keyed as given."""
         names = list(names)
         unread = sorted({name.lower() for name in names} & self._known_names() - self._values.keys() - self._unreadable)
-        for batch in batched(unread, _VALUES_PER_REQUEST):
+        for batch in batched(unread, _VALUES_PER_REQUEST, strict=False):
             if self._paused():
                 break
             try:

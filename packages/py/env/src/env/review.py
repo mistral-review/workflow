@@ -17,9 +17,7 @@ class Env(BaseEnv):
     allowed_trigger_authors: str = ""
     trigger_keyword: str = "@mistral-review"
     mistral_model: str = "mistral-5-flash"
-    mistral_reasoning_effort: Literal[
-        "none", "minimal", "low", "medium", "high", "xhigh", "max"
-    ] = "max"
+    mistral_reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] = "max"
     review_mode: Literal["general", "security"] = "general"
     post_inline_comments: bool = True
     post_summary: bool = True

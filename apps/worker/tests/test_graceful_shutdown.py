@@ -12,6 +12,7 @@ import threading
 
 import pytest
 from mistralai_capabilities.workflows import client as workflows_client
+
 from worker.entrypoints import worker as entrypoint
 
 

@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+
 from utils import mistral as mistral_clients
 from utils.mistral import (
     CallerCredentials,

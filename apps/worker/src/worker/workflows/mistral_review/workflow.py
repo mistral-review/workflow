@@ -30,9 +30,7 @@ class MistralReviewWorkflow:
             return ReviewOutcome(status="ignored", reason=decision.reason)
 
         plan = decision.plan
-        status = await review_status(
-            ReviewStatusInput(plan=plan, status="starting")
-        )
+        status = await review_status(ReviewStatusInput(plan=plan, status="starting"))
         step = "fetching context"
         try:
             context = await fetch_review_context(plan)
@@ -44,9 +42,7 @@ class MistralReviewWorkflow:
                     state=status,
                 )
             )
-            analysis = await analyze_review(
-                AnalyzeReviewInput(plan=plan, context=context)
-            )
+            analysis = await analyze_review(AnalyzeReviewInput(plan=plan, context=context))
 
             step = "publishing review"
             publication = None
