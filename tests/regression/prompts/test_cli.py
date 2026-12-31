@@ -568,6 +568,105 @@ def test_absent_field_error_handling() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Absent "response" property: must be rejected, not scored as zero-findings
+# ---------------------------------------------------------------------------
+
+
+def test_absent_response_rejected() -> None:
+    """A capture with NO 'response' property must exit 2, never score as valid."""
+    print("\n=== Absent response property ===")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        capture_dir = Path(tmpdir) / "captures"
+        fixture_id = "fp-generated-code"
+
+        capture_path = _create_adjudicated_capture(capture_dir, fixture_id)
+        original_capture = capture_path.read_bytes()
+
+        # --- Test 1: Delete 'response' entirely → all paths exit 2 ---
+        capture_data = json.loads(original_capture)
+        del capture_data["response"]
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        # Text mode
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id])
+        check("absent response: text exit 2", result.returncode == 2, f"got {result.returncode}")
+        check("absent response: text no traceback", "Traceback" not in result.stderr)
+        check("absent response: text no PASS", "RESULT: PASS" not in result.stdout)
+        check("absent response: text has recapture guidance", "recapture" in result.stderr.lower())
+
+        # JSON mode
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("absent response: json exit 2", result.returncode == 2, f"got {result.returncode}")
+        check("absent response: json no traceback", "Traceback" not in result.stderr)
+
+        # --write-baseline new file
+        absent_baseline = Path(tmpdir) / "absent.json"
+        result = run_harness(
+            [
+                "--replay-dir",
+                str(capture_dir),
+                "--fixture",
+                fixture_id,
+                "--json",
+                "--write-baseline",
+                str(absent_baseline),
+            ]
+        )
+        check("absent response: write-baseline exit 2", result.returncode == 2, f"got {result.returncode}")
+        check("absent response: no baseline created", not absent_baseline.exists())
+        check("absent response: write-baseline no traceback", "Traceback" not in result.stderr)
+
+        # --compare with existing baseline
+        result = run_harness(
+            [
+                "--replay-dir",
+                str(capture_dir),
+                "--fixture",
+                fixture_id,
+                "--compare",
+                str(BASELINE),
+            ]
+        )
+        check("absent response: compare exit 2", result.returncode == 2, f"got {result.returncode}")
+        check("absent response: compare no traceback", "Traceback" not in result.stderr)
+
+        # --- Test 2: 'response' present as null → also rejected ---
+        capture_data = json.loads(original_capture)
+        capture_data["response"] = None
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("null response: exit 2", result.returncode == 2, f"got {result.returncode}")
+        check("null response: no traceback", "Traceback" not in result.stderr)
+
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 3: Valid explicit zero-findings response → accepted (control) ---
+        # fp-generated-code already has zero findings in its recorded_output,
+        # so the valid capture control above already covers this. But let's
+        # be explicit: create a capture with response present and findings=[]
+        capture_data = json.loads(original_capture)
+        capture_data["response"]["findings"] = []
+        capture_data["response"]["verdict"] = "patch_correct"
+        capture_data["response"]["summary"] = "No issues found."
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check(
+            "explicit zero-findings response: exit 0",
+            result.returncode == 0,
+            f"got {result.returncode}: {result.stderr}",
+        )
+
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 4: Valid capture control ---
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("valid capture control exit 0", result.returncode == 0, f"got {result.returncode}")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -578,6 +677,7 @@ def main() -> int:
     test_blocker3_adjudication_scope()
     test_replay_staleness_fail_closed()
     test_absent_field_error_handling()
+    test_absent_response_rejected()
 
     print(f"\n{'=' * 60}")
     print(f"  Results: {PASS} passed, {FAIL} failed")

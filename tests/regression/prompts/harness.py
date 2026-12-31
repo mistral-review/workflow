@@ -907,7 +907,27 @@ def load_capture(path: Path) -> tuple[ModelOutput, CaptureProvenance, dict[str, 
     # fields flow through the existing fail-closed replay checks (exit 2 with
     # recapture guidance) instead of raising KeyError/AttributeError.
     # Invalid types are treated as missing (empty), same fail-closed path.
-    output = _parse_model_output(raw.get("response", {}))
+    #
+    # CRITICAL: "response" absent entirely is NOT the same as "response"
+    # present with an empty findings array. An absent response means there
+    # is no model output to score -- reject with exit 2, never treat as
+    # a valid zero-findings response.
+    if "response" not in raw:
+        print(
+            "error: capture has no 'response' property -- no model output to score.",
+            file=sys.stderr,
+        )
+        print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
+        sys.exit(2)
+    raw_response = raw["response"]
+    if not isinstance(raw_response, dict):
+        print(
+            "error: capture 'response' is not an object -- invalid capture format.",
+            file=sys.stderr,
+        )
+        print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
+        sys.exit(2)
+    output = _parse_model_output(raw_response)
     prov_raw = raw.get("provenance", {})
     if not isinstance(prov_raw, dict):
         prov_raw = {}
