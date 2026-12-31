@@ -967,7 +967,11 @@ def adjudicate_capture(
 
 
 def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureResult]:
-    """Replay saved captures. Blocks on prompt/input hash divergence (Contract 5)."""
+    """Replay saved captures. Fails closed on hash divergence or missing hashes.
+
+    Blocker fix: any prompt/input divergence OR missing/empty required hash
+    blocks replay with exit 2. Missing mode/key/hash must not bypass validation.
+    """
     results = []
     for fixture in fixtures:
         capture_path = capture_dir / f"{fixture.id}.capture.json"
@@ -976,22 +980,42 @@ def replay_captures(fixtures: list[Fixture], capture_dir: Path) -> list[FixtureR
             sys.exit(2)
         output, prov, _ = load_capture(capture_path)
 
-        # Contract 5: hash divergence blocks replay
-        current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
-        recorded_prompt_hash = prov.prompt_sha256.get(fixture.prompt_path.name, "")
-        if recorded_prompt_hash and current_prompt_hash != recorded_prompt_hash:
+        current_prompt_name = fixture.prompt_path.name
+
+        # Prompt hash: fail closed on missing key, empty value, or divergence.
+        recorded_prompt_hash = prov.prompt_sha256.get(current_prompt_name)
+        if not recorded_prompt_hash:
             print(
-                f"error: {fixture.id}: prompt SHA-256 diverged -- replay blocked",
+                f"error: {fixture.id}: no recorded prompt hash for {current_prompt_name} "
+                f"(missing key or mode switch) -- replay blocked.",
                 file=sys.stderr,
             )
+            print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
+            sys.exit(2)
+        current_prompt_hash = compute_prompt_sha256(fixture.prompt_path)
+        if current_prompt_hash != recorded_prompt_hash:
+            print(
+                f"error: {fixture.id}: prompt {current_prompt_name} SHA-256 diverged -- replay blocked.",
+                file=sys.stderr,
+            )
+            print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
             sys.exit(2)
 
-        current_input_hash = compute_input_sha256(fixture)
-        if prov.input_sha256 and current_input_hash != prov.input_sha256:
+        # Input hash: fail closed on missing/empty or divergence.
+        if not prov.input_sha256:
             print(
-                f"error: {fixture.id}: fixture input SHA-256 diverged -- replay blocked",
+                f"error: {fixture.id}: no recorded input hash -- replay blocked.",
                 file=sys.stderr,
             )
+            print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
+            sys.exit(2)
+        current_input_hash = compute_input_sha256(fixture)
+        if current_input_hash != prov.input_sha256:
+            print(
+                f"error: {fixture.id}: fixture input SHA-256 diverged -- replay blocked.",
+                file=sys.stderr,
+            )
+            print("       Recapture via --live and re-adjudicate.", file=sys.stderr)
             sys.exit(2)
 
         prov_type = prov.type
@@ -1714,9 +1738,12 @@ def main() -> int:
         print("       Adjudicate all captures before using --strict.", file=sys.stderr)
         return 2
 
-    # Blocker 2: refuse comparison when any capture has hash divergence.
+    # Blocker 2 + replay staleness fix: refuse baseline writing or comparison
+    # when any capture has hash divergence. A stale or hash-incomplete capture
+    # must never print PASS, produce metrics presented as valid, or
+    # create/overwrite a baseline.
     stale_results = [r for r in results if r.stale]
-    if stale_results and args.compare:
+    if stale_results and (args.compare or args.write_baseline):
         stale_ids = [r.fixture_id for r in stale_results]
         print(
             f"error: {len(stale_results)} capture(s) have hash divergence: {stale_ids}",
@@ -1725,7 +1752,7 @@ def main() -> int:
         for r in stale_results:
             print(f"       {r.fixture_id}: {r.staleness_note}", file=sys.stderr)
         print(
-            "       Recapture via --live and re-adjudicate before comparing.",
+            "       Recapture via --live and re-adjudicate before comparing or writing baselines.",
             file=sys.stderr,
         )
         return 2

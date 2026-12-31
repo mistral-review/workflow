@@ -293,6 +293,178 @@ def test_blocker3_adjudication_scope() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Replay staleness: fail closed on missing/empty/divergent hashes
+# ---------------------------------------------------------------------------
+
+
+def _create_adjudicated_capture(capture_dir: Path, fixture_id: str) -> Path:
+    """Create an adjudicated v2 capture for a fixture."""
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    fixture_path = FIXTURES_DIR / f"{fixture_id}.json"
+    fixture_data = json.loads(fixture_path.read_text())
+    recorded = fixture_data["recorded_output"]
+    prov = fixture_data.get("provenance", {})
+
+    capture = {
+        "format_version": 2,
+        "fixture_id": fixture_id,
+        "captured_at": "2026-12-31T00:00:00Z",
+        "provenance": {
+            "type": "simulated",
+            "requested_model": "mistral-5-flash",
+            "returned_model": None,
+            "prompt_sha256": prov.get("prompt_hashes", {}),
+            "input_sha256": prov.get("input_sha256", ""),
+            "adjudication_status": "adjudicated",
+        },
+        "response": recorded,
+        "adjudication": {
+            "status": "adjudicated",
+            "adjudicated_at": "2026-12-31T00:00:00Z",
+            "adjudicated_by": "test",
+            "findings": [
+                {
+                    "index": i,
+                    "controlled_kind": f.get("adjudication", {}).get("controlled_kind"),
+                }
+                for i, f in enumerate(recorded.get("findings", []))
+            ],
+        },
+    }
+    path = capture_dir / f"{fixture_id}.capture.json"
+    path.write_text(json.dumps(capture, indent=2) + "\n")
+    return path
+
+
+def test_replay_staleness_fail_closed() -> None:
+    """Replay staleness: missing/empty/divergent hashes must exit 2."""
+    print("\n=== Replay staleness: fail closed ===")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        capture_dir = Path(tmpdir) / "captures"
+        fixture_id = "fp-generated-code"
+
+        # Create an adjudicated capture with valid hashes
+        capture_path = _create_adjudicated_capture(capture_dir, fixture_id)
+        original_capture = capture_path.read_bytes()
+
+        # Get the fixture's original content for restoration
+        fixture_path = FIXTURES_DIR / f"{fixture_id}.json"
+        original_fixture = fixture_path.read_text()
+
+        # --- Test 1: Mode change → replay --json must exit 2 ---
+        try:
+            data = json.loads(original_fixture)
+            data["mode"] = "security"  # Switch from general
+            fixture_path.write_text(json.dumps(data, indent=2) + "\n")
+
+            result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+            check("mode change replay --json exits 2", result.returncode == 2, f"got {result.returncode}")
+            check(
+                "mode change error mentions hash", "hash" in result.stderr.lower() or "prompt" in result.stderr.lower()
+            )
+        finally:
+            fixture_path.write_text(original_fixture)
+
+        # --- Test 2: Mode change → replay --write-baseline must exit 2, no file ---
+        stale_baseline = Path(tmpdir) / "stale.json"
+        try:
+            data = json.loads(original_fixture)
+            data["mode"] = "security"
+            fixture_path.write_text(json.dumps(data, indent=2) + "\n")
+
+            result = run_harness(
+                [
+                    "--replay-dir",
+                    str(capture_dir),
+                    "--fixture",
+                    fixture_id,
+                    "--write-baseline",
+                    str(stale_baseline),
+                ]
+            )
+            check("mode change replay --write-baseline exits 2", result.returncode == 2, f"got {result.returncode}")
+            check("mode change no baseline file created", not stale_baseline.exists())
+        finally:
+            fixture_path.write_text(original_fixture)
+
+        # --- Test 3: Empty prompt_sha256={} → replay must exit 2 ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["prompt_sha256"] = {}
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("empty prompt_sha256 replay exits 2", result.returncode == 2, f"got {result.returncode}")
+        check("empty prompt_sha256 error message", "hash" in result.stderr.lower())
+
+        # Restore capture
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 4: Empty input_sha256="" → replay must exit 2 ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["input_sha256"] = ""
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("empty input_sha256 replay exits 2", result.returncode == 2, f"got {result.returncode}")
+
+        # Restore capture
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 5: Missing mode/key (prompt_sha256 has wrong key) → exit 2 ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["prompt_sha256"] = {"nonexistent.md": "abc123"}
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("missing mode/key replay exits 2", result.returncode == 2, f"got {result.returncode}")
+
+        # Restore capture
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 6: Nonempty differing hash (control) → exit 2 ---
+        capture_data = json.loads(original_capture)
+        # Corrupt the prompt hash with a different valid-looking hash
+        for key in capture_data["provenance"]["prompt_sha256"]:
+            capture_data["provenance"]["prompt_sha256"][key] = "0" * 64
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check("differing hash replay exits 2 (control)", result.returncode == 2, f"got {result.returncode}")
+
+        # Restore capture
+        capture_path.write_bytes(original_capture)
+
+        # --- Test 7: Valid capture replays successfully (control) ---
+        result = run_harness(["--replay-dir", str(capture_dir), "--fixture", fixture_id, "--json"])
+        check(
+            "valid capture replay exit 0 (control)", result.returncode == 0, f"got {result.returncode}: {result.stderr}"
+        )
+
+        # --- Test 8: replay --write-baseline with empty input_sha256 → exit 2, no file ---
+        capture_data = json.loads(original_capture)
+        capture_data["provenance"]["input_sha256"] = ""
+        capture_path.write_text(json.dumps(capture_data, indent=2) + "\n")
+        stale_baseline2 = Path(tmpdir) / "stale2.json"
+
+        result = run_harness(
+            [
+                "--replay-dir",
+                str(capture_dir),
+                "--fixture",
+                fixture_id,
+                "--write-baseline",
+                str(stale_baseline2),
+            ]
+        )
+        check("empty input_sha256 --write-baseline exits 2", result.returncode == 2, f"got {result.returncode}")
+        check("empty input_sha256 no baseline created", not stale_baseline2.exists())
+
+        # Restore
+        capture_path.write_bytes(original_capture)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -301,6 +473,7 @@ def main() -> int:
     test_blocker1_pending_no_metrics()
     test_blocker2_hash_enforcement()
     test_blocker3_adjudication_scope()
+    test_replay_staleness_fail_closed()
 
     print(f"\n{'=' * 60}")
     print(f"  Results: {PASS} passed, {FAIL} failed")
