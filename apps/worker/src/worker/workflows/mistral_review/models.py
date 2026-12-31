@@ -156,7 +156,8 @@ class PublicationResult(ReviewModel):
     inline_created: int = Field(default=0, ge=0)
     inline_existing: int = Field(default=0, ge=0)
     inline_rejected: int = Field(default=0, ge=0)
-    summary_status: Literal["not_requested", "created", "updated", "existing"] = "not_requested"
+    summary_status: Literal["not_requested", "created", "updated", "existing", "partial"] = "not_requested"
+    summary_parts: int = Field(default=1, ge=1)
     notes: list[str] = Field(default_factory=list, max_length=50)
 
 

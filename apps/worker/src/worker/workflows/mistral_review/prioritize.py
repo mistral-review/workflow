@@ -16,9 +16,12 @@ from .models import ChangedFile, ReviewConfig
 # remaining context budget.
 SKIP_REASON_BUDGET = "over context budget"
 
-# Reason recorded on every file that has no exploitable material at all: no
-# diff patch and no readable current content, so there is nothing to review.
-SKIP_REASON_NO_MATERIAL = "no diff patch or readable content available"
+# Reasons recorded on files with no diff patch and no reviewable content.
+# They distinguish genuinely empty content from unreadable content and from
+# content that was never collected (beyond MAX_CONTEXT_FILES).
+SKIP_REASON_CONTENT_EMPTY = "no diff patch; content is empty"
+SKIP_REASON_CONTENT_UNREADABLE = "no diff patch; content unreadable"
+SKIP_REASON_CONTENT_NOT_COLLECTED = "no diff patch; content not collected"
 
 
 def parse_patterns(csv: str) -> tuple[str, ...]:

@@ -300,13 +300,7 @@ def render_file_coverage(files: list[ChangedFile], config: ReviewConfig) -> list
     if not skipped:
         return []
     reviewed = [file for file in files if file.context_included]
-    header = f"**File coverage: {len(reviewed)} of {len(files)} files reviewed, {len(skipped)} skipped.**"
-    if any(file.skip_reason == SKIP_REASON_BUDGET for file in skipped):
-        header += (
-            f" The diff exceeded the {config.max_diff_chars}-char context budget;"
-            " files entered the budget in priority order, highest priority first."
-        )
-    lines = [header]
+    lines = [_coverage_header(files, config)]
     lines.extend(["", f"**Skipped files ({len(skipped)}):**"])
     for file in skipped:
         reasons = [
@@ -317,7 +311,7 @@ def render_file_coverage(files: list[ChangedFile], config: ReviewConfig) -> list
             )
             if label
         ]
-        lines.append(f"- `{_inline_code(file.path, 200)}` — {'; '.join(reasons)}")
+        lines.append(f"- `{_inline_code(file.path, 4_096)}` — {'; '.join(reasons)}")
     if reviewed:
         lines.extend(["", f"**Reviewed files ({len(reviewed)}):**"])
         for file in reviewed:
@@ -330,8 +324,40 @@ def render_file_coverage(files: list[ChangedFile], config: ReviewConfig) -> list
                 if label
             ]
             suffix = f" ({'; '.join(labels)})" if labels else ""
-            lines.append(f"- `{_inline_code(file.path, 200)}`{suffix}")
+            lines.append(f"- `{_inline_code(file.path, 4_096)}`{suffix}")
     return lines
+
+
+def _verdict_line(
+    plan: ReviewPlan,
+    head_sha: str,
+    analysis: ReviewAnalysis,
+    files: list[ChangedFile] | None,
+) -> str:
+    verdict = {
+        "patch_correct": "OK",
+        "patch_incorrect": "CHANGES REQUESTED",
+        "inconclusive": "INCONCLUSIVE",
+    }[analysis.verdict]
+    short_sha = _inline_code(head_sha[:10], 10)
+    line = f"**Verdict: {verdict}** | **Findings: {len(analysis.findings)}** | **Commit:** `{short_sha}`"
+    if files is not None:
+        skipped_count = sum(1 for file in files if not file.context_included)
+        if skipped_count:
+            line += f" | **Coverage: {len(files) - skipped_count}/{len(files)} files reviewed**"
+    return line
+
+
+def _coverage_header(files: list[ChangedFile], config: ReviewConfig) -> str:
+    skipped = [file for file in files if not file.context_included]
+    reviewed = len(files) - len(skipped)
+    header = f"**File coverage: {reviewed} of {len(files)} files reviewed, {len(skipped)} skipped.**"
+    if any(file.skip_reason == SKIP_REASON_BUDGET for file in skipped):
+        header += (
+            f" The diff exceeded the {config.max_diff_chars}-char context budget;"
+            " files entered the budget in priority order, highest priority first."
+        )
+    return header
 
 
 def render_summary(
@@ -344,23 +370,12 @@ def render_summary(
 ) -> str:
     target = plan.target
     label = "Security Review" if target.mode == "security" else "Code Review"
-    verdict = {
-        "patch_correct": "OK",
-        "patch_incorrect": "CHANGES REQUESTED",
-        "inconclusive": "INCONCLUSIVE",
-    }[analysis.verdict]
-    short_sha = _inline_code(head_sha[:10], 10)
-    verdict_line = f"**Verdict: {verdict}** | **Findings: {len(analysis.findings)}** | **Commit:** `{short_sha}`"
-    if files is not None:
-        skipped_count = sum(1 for file in files if not file.context_included)
-        if skipped_count:
-            verdict_line += f" | **Coverage: {len(files) - skipped_count}/{len(files)} files reviewed**"
     lines = [
         summary_marker(target.mode),
         "",
         f"### Mistral {label}",
         "",
-        verdict_line,
+        _verdict_line(plan, head_sha, analysis, files),
     ]
 
     coverage_limits = list(analysis.coverage_limits)
@@ -417,3 +432,187 @@ def render_summary(
         ]
     )
     return "\n".join(lines)
+
+
+# --- Comment size enforcement and split publication -------------------------
+
+# GitHub refuses IssueComment bodies beyond 65,536 characters. Every comment
+# this worker posts is kept at or below COMMENT_SAFE_BYTES (UTF-8 bytes),
+# leaving a safety margin under that limit; an oversized report is split into
+# multiple idempotent part comments instead of failing publication.
+MAX_COMMENT_BYTES = 65_536
+COMMENT_SAFE_BYTES = 64_000
+
+# Flat per-part allowances for the part marker, heading, pointer line and
+# blank lines, plus the failure notice reserved in part 1. They exceed the
+# actual overhead, which keeps packing single-pass and deterministic.
+_PART_OVERHEAD_ALLOWANCE = 512
+_NOTICE_ALLOWANCE = 384
+
+_SUMMARY_PART_MARKER = re.compile(
+    r'<!-- mistral-review-summary-part:v1 \{"mode":"([^"]+)","part":(\d+),"parts":(\d+)\} -->'
+)
+
+
+def summary_part_marker(mode: str, part: int, parts: int) -> str:
+    """Idempotency marker for one part of a split summary comment.
+
+    Carries the review identity (mode, like the classic summary marker), the
+    part index and the total part count, so repeated publishes update in
+    place and stale parts can be found and removed.
+    """
+    if mode not in {"general", "security"}:
+        raise ValueError("invalid mode for summary part marker")
+    if parts < 1 or part < 1 or part > parts:
+        raise ValueError("invalid part index for summary part marker")
+    marker = {"mode": mode, "part": part, "parts": parts}
+    return f"<!-- mistral-review-summary-part:v1 {json.dumps(marker, separators=(',', ':'))} -->"
+
+
+def parse_summary_part_marker(body: str, mode: str) -> int | None:
+    """Return the part index carried by *body* for *mode*, or None."""
+    match = _SUMMARY_PART_MARKER.search(body)
+    if match is None or match.group(1) != mode:
+        return None
+    return int(match.group(2))
+
+
+def render_incomplete_notice(failed_parts: list[int], total: int) -> str:
+    """Explicit notice appended to part 1 when some parts failed to publish."""
+    shown = failed_parts[:10]
+    indices = ", ".join(str(part) for part in shown)
+    if len(failed_parts) > len(shown):
+        indices += f" and {len(failed_parts) - len(shown)} more"
+    return (
+        f"> **Incomplete publication:** part(s) {indices} of {total} could not be posted; "
+        "this report is incomplete. Retry the review to complete it."
+    )
+
+
+def _split_summary_units(
+    plan: ReviewPlan,
+    head_sha: str,
+    analysis: ReviewAnalysis,
+    notes: list[str],
+    files: list[ChangedFile] | None,
+) -> list[str]:
+    """Content units of the summary in publication order, for split mode."""
+    target = plan.target
+    units: list[str] = [_verdict_line(plan, head_sha, analysis, files)]
+    coverage_limits = list(analysis.coverage_limits)
+    if coverage_limits:
+        first_limit = " ".join(sanitize_text(coverage_limits[0], 1_000).split())
+        units.append(f"> **Coverage limited:** {first_limit or 'Review context was truncated.'}")
+    if files is not None and any(not file.context_included for file in files):
+        # The coverage header sits early so a split report states its coverage
+        # on the first part; the per-file bullets follow later.
+        units.append(_coverage_header(files, plan.config))
+    units.extend(["", "#### Analysis", ""])
+    units.append(sanitize_text(analysis.summary, 6_000).strip() or "(empty summary)")
+    if analysis.findings:
+        units.extend(["", "#### Findings", ""])
+        for finding in analysis.findings:
+            title = " ".join(sanitize_text(finding.title, 300).split())
+            path = _inline_code(finding.path, 4_096)
+            units.append(f"- [{finding.priority}] `{path}:{finding.line}` {title}")
+    else:
+        units.extend(["", "No findings reported."])
+    limits = coverage_limits + list(notes)
+    if limits:
+        units.extend(["", "#### Coverage and validation notes", ""])
+        units.extend(f"- {sanitize_text(item, 1_000).strip()}" for item in limits[:50])
+    if files is not None:
+        coverage_lines = render_file_coverage(files, plan.config)
+        if coverage_lines:
+            units.extend(["", "#### File coverage (per-file list)"])
+            units.extend(coverage_lines[1:])  # the header line was already emitted above
+    delivery = _inline_code(target.delivery_id, 128)
+    repository = _inline_code(target.repository, 200)
+    units.extend(
+        [
+            "",
+            "This review was generated from the diff and file excerpts supplied to the model. "
+            "It does not replace running the project tests.",
+            "",
+            f"Delivery: `{delivery}`. Repository: `{repository}`.",
+        ]
+    )
+    return units
+
+
+def _pack_summary_units(units: list[str], first_budget: int, other_budget: int) -> list[list[str]]:
+    """Greedily pack content units into parts within their UTF-8 byte budgets.
+
+    A unit that alone exceeds its budget is placed on its own part; the hard
+    size guard at publication then fails loudly rather than silently
+    truncating content.
+    """
+    parts: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    budget = first_budget
+    for unit in units:
+        unit_bytes = len(unit.encode("utf-8")) + 1  # joining newline
+        if current and current_bytes + unit_bytes > budget:
+            parts.append(current)
+            current = []
+            current_bytes = 0
+            budget = other_budget
+        current.append(unit)
+        current_bytes += unit_bytes
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _render_summary_part(
+    plan: ReviewPlan,
+    index: int,
+    total: int,
+    unit_lines: list[str],
+) -> str:
+    target = plan.target
+    label = "Security Review" if target.mode == "security" else "Code Review"
+    lines: list[str] = []
+    if index == 1:
+        # Part 1 carries the classic summary marker so the existing
+        # find-or-update idempotency keeps locating the main comment.
+        lines.append(summary_marker(target.mode))
+    lines.append(summary_part_marker(target.mode, index, total))
+    lines.append("")
+    continued = " (continued)" if index > 1 else ""
+    lines.append(f"### Mistral {label} — part {index}/{total}{continued}")
+    lines.append("")
+    lines.extend(unit_lines)
+    if index < total:
+        lines.extend(["", f"*(Continued in part {index + 1}/{total}.)*"])
+    else:
+        lines.extend(["", f"*(End of report — {total} parts.)*"])
+    return "\n".join(lines)
+
+
+def render_summary_parts(
+    plan: ReviewPlan,
+    head_sha: str,
+    analysis: ReviewAnalysis,
+    notes: list[str],
+    *,
+    files: list[ChangedFile] | None = None,
+) -> list[str]:
+    """Render the summary as one comment, or as split parts when oversized.
+
+    The single-part body is byte-identical to render_summary. When its UTF-8
+    size exceeds COMMENT_SAFE_BYTES, the report is split into deterministically
+    packed part comments, each within the safe byte budget and carrying an
+    idempotency marker with its part index and the total part count. Full
+    paths and every skip reason remain identifiable across the parts.
+    """
+    body = render_summary(plan, head_sha, analysis, notes, files=files)
+    if len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES:
+        return [body]
+    units = _split_summary_units(plan, head_sha, analysis, notes, files)
+    first_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE - _NOTICE_ALLOWANCE
+    other_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE
+    packed = _pack_summary_units(units, first_budget, other_budget)
+    total = len(packed)
+    return [_render_summary_part(plan, index, total, unit_lines) for index, unit_lines in enumerate(packed, start=1)]

@@ -392,10 +392,16 @@ a deterministic first pass:
   reviewed from its patch. A file that fits neither is skipped with the
   reason `over context budget`, and the next file is tried — one oversized
   file cannot block smaller ones.
-- **No-material exclusion.** A file with no diff patch and no readable
-  content has nothing to review: its section is not rendered, it is never
-  counted as reviewed, and it is published with the reason
-  `no diff patch or readable content available`.
+- **No-material exclusion.** Reviewable material is determined from actual
+  content, never key presence: a patch counts only when it carries real
+  change lines (`+`/`-`), and content counts only when the decoded text is
+  non-whitespace. A file with neither is not rendered and never counted as
+  reviewed; it is published with an accurate reason — `no diff patch;
+  content is empty`, `no diff patch; content unreadable` (fetch/decode
+  failure, invalid Base64, binary) or `no diff patch; content not
+  collected` (beyond `MAX_CONTEXT_FILES`). A valid patch keeps a file
+  reviewable even when its current content is empty (for example a deleted
+  file).
 - **Inconclusive when nothing was reviewable.** If no changed file with
   reviewable material (diff patch or current content) reached the model
   context, validation forces the verdict to `inconclusive` with an explicit
@@ -404,8 +410,24 @@ a deterministic first pass:
   verdict line (`Coverage: X/Y files reviewed`) and lists **every** collected
   file — skipped files first, each with its reason, then reviewed files
   (with their priority class and a `patch only` mark when the content did
-  not fit). No row cap hides exclusions. Findings targeting skipped files
-  are rejected by location validation, as before.
+  not fit). Full paths are never truncated, so same-prefix paths stay
+  distinguishable, and no row cap hides exclusions. Findings targeting
+  skipped files are rejected by location validation, as before.
+- **Comment size enforcement and split publication.** Every comment body is
+  kept at or below 64,000 UTF-8 bytes — a safety margin under GitHub's
+  65,536-character IssueComment limit — with a hard guard that fails loudly
+  rather than truncating. When the summary exceeds the safe budget it is
+  split into deterministically packed part comments; each part carries an
+  idempotency marker with the review identity, its part index and the total
+  part count (`<!-- mistral-review-summary-part:v1 ... -->`), and part 1
+  also carries the classic summary marker so the existing find-or-update
+  idempotency is reused. Repeated publishes update in place without
+  duplicates; a shrinking part count deletes stale parts; a failed part is
+  recorded in the publication result (`summary_status="partial"`) and part 1
+  carries an explicit incomplete-publication notice until a retry completes
+  the report. The verdict line and part headings make split coverage
+  explicit, and full paths plus every skip reason remain identifiable
+  across the parts.
 - **Within budget, nothing changes for reviewable files.** When the whole
   diff fits, file sections keep their GitHub API order and the context is
   byte-identical to the single-pass behavior (golden-tested); no coverage

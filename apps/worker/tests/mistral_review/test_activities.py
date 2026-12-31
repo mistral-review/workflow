@@ -1,4 +1,5 @@
 import base64
+import re
 from types import SimpleNamespace
 
 import mistralai.workflows as workflows
@@ -156,7 +157,21 @@ class FakeSession:
         self.added_reactions = []
         self.deleted_reactions = []
         self.next_reaction_id = 1
+        self.next_issue_comment_id = 1
+        self.deleted_comment_ids = []
+        self.fail_summary_parts = set()
         self.closed = False
+
+    def _check_comment_size(self, body):
+        """Simulate GitHub's 65,536-character IssueComment limit."""
+        if len(body.encode("utf-8")) > 65_536:
+            raise workflows.WorkflowError("github_http_422", non_retryable=True)
+
+    def _fail_part(self, body):
+        match = re.search(r'mistral-review-summary-part:v1 \{"mode":"[^"]+","part":(\d+)', body)
+        if match and int(match.group(1)) in self.fail_summary_parts:
+            return int(match.group(1))
+        return None
 
     async def get_json(self, path, *, expected=(200,), params=None):
         if path.endswith("/pulls/42/files"):
@@ -187,12 +202,17 @@ class FakeSession:
             self.review_comments.append(comment)
             return comment
         if path.endswith("/issues/42/comments"):
+            body = payload["body"]
+            self._check_comment_size(body)
+            if self._fail_part(body) is not None:
+                raise workflows.WorkflowError("github_http_422", non_retryable=True)
             comment = {
-                "id": len(self.issue_comments) + 1,
-                "body": payload["body"],
+                "id": self.next_issue_comment_id,
+                "body": body,
                 "user": {"login": "mistral-review[bot]"},
                 "performed_via_github_app": {"id": 123},
             }
+            self.next_issue_comment_id += 1
             self.issue_comments.append(comment)
             return comment
         raise AssertionError(f"unexpected POST {path}")
@@ -200,11 +220,19 @@ class FakeSession:
     async def patch_json(self, path, payload):
         self.patches.append((path, payload))
         comment_id = int(path.rsplit("/", 1)[1])
+        body = payload["body"]
+        self._check_comment_size(body)
+        if self._fail_part(body) is not None:
+            raise workflows.WorkflowError("github_http_422", non_retryable=True)
         for comment in self.issue_comments:
             if comment["id"] == comment_id:
-                comment["body"] = payload["body"]
+                comment["body"] = body
                 return comment
         raise AssertionError(f"unexpected PATCH {path}")
+
+    async def delete_comment(self, repository, comment_id):
+        self.deleted_comment_ids.append(comment_id)
+        self.issue_comments[:] = [comment for comment in self.issue_comments if comment["id"] != comment_id]
 
     async def get_reactions(self, repository, comment_id, *, page):
         if page != 1:
@@ -267,7 +295,8 @@ async def test_fetch_context_collects_diff_and_current_content(fake_session):
 
 
 async def test_fetch_context_marks_files_outside_budget_as_not_included(fake_session):
-    fake_session.files[0]["patch"] = "x" * 5_000
+    # A valid patch with real change lines whose section exceeds the budget.
+    fake_session.files[0]["patch"] = "@@ -1 +1,2500 @@\n" + "+x\n" * 2_500
     plan = make_plan(max_diff_chars=4_000, max_file_chars=1_000)
 
     context = await fetch_context_logic(plan)
@@ -715,8 +744,8 @@ async def test_large_pr_within_budget_keeps_api_order_and_full_coverage(fake_ses
 async def run_review_e2e(fake_session, monkeypatch, plan, analysis):
     """Traverse the real fetch -> analyze -> publish path with a simulated model.
 
-    Returns (context, analyzed, publication, summary_body) where summary_body
-    is the comment publish_review actually posted.
+    Returns (context, analyzed, publication, bodies) where bodies are the
+    issue comments publish_review actually posted (one per summary part).
     """
     context = await fetch_context_logic(plan)
     assert len(context.context_text) <= plan.config.max_diff_chars
@@ -726,8 +755,9 @@ async def run_review_e2e(fake_session, monkeypatch, plan, analysis):
     publication = await publish_logic(
         PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
     )
-    assert len(fake_session.issue_comments) == 1
-    return context, analyzed, publication, fake_session.issue_comments[0]["body"]
+    assert fake_session.issue_comments
+    bodies = [comment["body"] for comment in fake_session.issue_comments]
+    return context, analyzed, publication, bodies
 
 
 async def test_e2e_patch_only_fallback_reviews_files_whose_content_does_not_fit(fake_session, monkeypatch):
@@ -756,7 +786,8 @@ async def test_e2e_patch_only_fallback_reviews_files_whose_content_does_not_fit(
     plan = make_plan(max_diff_chars=4_000)
     analysis = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
 
-    context, analyzed, publication, body = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    body = bodies[0]
 
     by_path = {file.path: file for file in context.files}
     for path in ("src/a.py", "src/b.py"):
@@ -788,7 +819,8 @@ async def test_e2e_zero_reviewable_files_forces_inconclusive(fake_session, monke
     plan = make_plan(max_diff_chars=4_000)
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    context, analyzed, publication, body = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    body = bodies[0]
 
     assert all(not file.context_included for file in context.files)
     assert all(file.skip_reason == "over context budget" for file in context.files)
@@ -818,11 +850,12 @@ async def test_e2e_file_without_code_is_not_counted_as_reviewed(fake_session, mo
     plan = make_plan(max_diff_chars=4_000)
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    context, analyzed, publication, body = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    body = bodies[0]
 
     by_path = {file.path: file for file in context.files}
     assert by_path["src/auth.py"].context_included is False
-    assert by_path["src/auth.py"].skip_reason == "no diff patch or readable content available"
+    assert by_path["src/auth.py"].skip_reason == "no diff patch; content unreadable"
     assert by_path["src/big.py"].skip_reason == "over context budget"
     assert "## File: src/auth.py" not in context.context_text
     assert any("had no diff patch or readable content" in note for note in context.coverage_limits)
@@ -830,7 +863,7 @@ async def test_e2e_file_without_code_is_not_counted_as_reviewed(fake_session, mo
     # real reasons visible in the published summary.
     assert analyzed.verdict == "inconclusive"
     assert "**Coverage: 0/2 files reviewed**" in body
-    assert "- `src/auth.py` — critical path; no diff patch or readable content available" in body
+    assert "- `src/auth.py` — critical path; no diff patch; content unreadable" in body
     assert "- `src/big.py` — over context budget" in body
 
 
@@ -864,7 +897,8 @@ async def test_e2e_exclusions_stay_visible_beyond_fifty_files(fake_session, monk
     plan = make_plan(max_diff_chars=10_000)
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    context, analyzed, publication, body = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    body = bodies[0]
 
     by_path = {file.path: file for file in context.files}
     assert by_path["src/big.py"].context_included is False
@@ -1008,8 +1042,336 @@ async def test_within_budget_published_comment_is_byte_identical(fake_session, m
     plan = make_plan()
     analysis = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
 
-    context, analyzed, publication, body = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    body = bodies[0]
 
     assert analyzed.verdict == "patch_correct"
     assert publication.summary_status == "created"
     assert body == TINY_PR_GOLDEN_COMMENT
+
+
+def test_has_patch_material_requires_actual_change_lines():
+    assert activities._has_patch_material("@@ -1 +1,2 @@\n-old\n+new") is True
+    assert activities._has_patch_material("@@ -1,2 +0,0 @@\n-old\n-old two") is True  # deleted file
+    assert activities._has_patch_material("") is False
+    assert activities._has_patch_material("   \n  ") is False
+    assert activities._has_patch_material("@@ -1 +1 @@\n") is False  # header only, no changes
+    assert activities._has_patch_material("x" * 5_000) is False  # no change lines at all
+
+
+def test_ensure_comment_size_guard():
+    activities._ensure_comment_size("x" * 100)
+    activities._ensure_comment_size("é" * 20_000)  # 40,000 UTF-8 bytes: still fine
+    with pytest.raises(workflows.WorkflowError, match="comment_too_large"):
+        activities._ensure_comment_size("x" * 70_000)
+    with pytest.raises(workflows.WorkflowError, match="comment_too_large"):
+        activities._ensure_comment_size("é" * 40_000)  # 80,000 UTF-8 bytes
+
+
+def fill_long_path_pr_session(session, path_length, count=300, multibyte=False):
+    """Many files with long paths, tiny valid patches, no contents."""
+    session.pr["changed_files"] = count
+    files = []
+    for index in range(count):
+        if multibyte:
+            path = "src/" + "é" * 90 + f"/{index:04d}.py"
+        else:
+            path = "src/" + "p" * (path_length - 12) + f"/{index:04d}.py"
+            assert len(path) == path_length
+        files.append(
+            {
+                "filename": path,
+                "status": "modified",
+                "additions": 1,
+                "deletions": 0,
+                "patch": "@@ -1 +1 @@\n+x",
+            }
+        )
+    session.files = files
+    session.contents = {}
+
+
+def _main_body(bodies):
+    """The part carrying the classic summary marker (posted last when split)."""
+    return next(body for body in bodies if "<!-- mistral-review-summary:v1" in body)
+
+
+@pytest.mark.parametrize("path_length", [190, 215])
+async def test_e2e_long_paths_split_into_bounded_parts(fake_session, monkeypatch, path_length):
+    """F1: 300 long paths split into parts within the safe UTF-8 byte budget."""
+    fill_long_path_pr_session(fake_session, path_length)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_status == "created"
+    assert publication.summary_parts == len(bodies)
+    assert len(bodies) >= 2  # the report had to be split
+    sizes = [len(body.encode("utf-8")) for body in bodies]
+    assert all(size <= 64_000 for size in sizes)  # COMMENT_SAFE_BYTES
+    assert max(sizes) > 60_000  # packing is tight, not wasteful
+    # Every part carries its idempotency marker; part 1 also the classic one.
+    assert all("mistral-review-summary-part:v1" in body for body in bodies)
+    main = _main_body(bodies)
+    assert "**Verdict: OK**" in main
+    assert "**Coverage:" in main
+    # Full paths are never truncated: first, last and a same-prefix pair.
+    first_path = fake_session.files[0]["filename"]
+    second_path = fake_session.files[1]["filename"]
+    last_path = fake_session.files[-1]["filename"]
+    assert len(first_path) == path_length
+    assert first_path[: path_length - 8] == second_path[: path_length - 8]  # common prefix
+    assert first_path != second_path
+    for path in (first_path, second_path, last_path):
+        assert any(path in body for body in bodies), path
+    # Every skip reason remains identifiable across the parts.
+    assert sum("over context budget" in body for body in bodies) >= 1
+    assert analyzed.verdict == "patch_correct"
+
+
+async def test_e2e_multibyte_paths_split_by_utf8_bytes(fake_session, monkeypatch):
+    """F1: packing measures UTF-8 bytes, not characters."""
+    fill_long_path_pr_session(fake_session, path_length=0, multibyte=True)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    total_bytes = sum(len(body.encode("utf-8")) for body in bodies)
+    total_chars = sum(len(body) for body in bodies)
+    assert total_bytes > 64_000  # bytes alone forced the split...
+    assert total_chars < 64_000  # ...while characters would have fit one comment
+    assert publication.summary_parts == len(bodies) >= 2
+    for body in bodies:
+        assert len(body.encode("utf-8")) <= 64_000
+    # Full multibyte paths survive across the parts.
+    last_path = fake_session.files[-1]["filename"]
+    assert any(last_path in body for body in bodies)
+
+
+async def test_e2e_repeated_publish_is_idempotent(fake_session, monkeypatch):
+    """F1: repeated publishes update in place without duplicates."""
+    fill_long_path_pr_session(fake_session, 190)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    count = len(fake_session.issue_comments)
+    assert first.summary_parts == count >= 2
+
+    publication = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
+    )
+
+    assert publication.summary_status == "existing"
+    assert publication.summary_parts == count
+    assert len(fake_session.issue_comments) == count  # no duplicates
+    assert fake_session.patches == []  # nothing needed updating
+    assert fake_session.deleted_comment_ids == []
+
+
+async def test_e2e_part_count_shrink_deletes_stale_parts(fake_session, monkeypatch):
+    """F1: shrinking the part count removes stale old parts."""
+    fill_long_path_pr_session(fake_session, 190)
+    small_plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, small_plan, analysis)
+    assert first.summary_parts >= 2
+    main_id = next(
+        comment["id"] for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
+    )
+    all_ids = [comment["id"] for comment in fake_session.issue_comments]
+
+    # Re-publish within a large budget: everything is reviewed, the coverage
+    # section disappears, and the report collapses to a single comment.
+    big_plan = make_plan(max_diff_chars=1_000_000)
+    big_context = await fetch_context_logic(big_plan)
+    publication = await publish_logic(
+        PublishReviewInput(
+            plan=big_plan,
+            head_sha=big_context.head_sha,
+            files=big_context.files,
+            analysis=analyzed,
+        )
+    )
+
+    assert publication.summary_parts == 1
+    assert publication.summary_status in {"created", "updated"}
+    assert len(fake_session.issue_comments) == 1
+    assert fake_session.issue_comments[0]["id"] == main_id
+    assert sorted(fake_session.deleted_comment_ids) == sorted(i for i in all_ids if i != main_id)
+    assert "mistral-review-summary-part:v1" not in fake_session.issue_comments[0]["body"]
+
+
+async def test_e2e_part_failure_marks_partial_and_retry_completes(fake_session, monkeypatch):
+    """F1: a failed part is explicit, and a retry completes the report."""
+    fill_long_path_pr_session(fake_session, 190)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    fake_session.fail_summary_parts = {2}
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_status == "partial"
+    total = publication.summary_parts
+    assert total >= 2
+    assert any("Summary part 2/" in note and "incomplete" in note for note in publication.notes)
+    assert len(bodies) == total - 1  # part 2 is missing
+    main = _main_body(bodies)
+    assert "Incomplete publication" in main
+    assert "part(s) 2 of" in main
+    assert all("mistral-review-summary-part:v1" in body for body in bodies)
+
+    # Retry with the failure cleared: every part posts, the notice disappears.
+    fake_session.fail_summary_parts = set()
+    retry = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
+    )
+
+    assert retry.summary_status in {"created", "updated"}
+    assert retry.summary_parts == total
+    bodies = [comment["body"] for comment in fake_session.issue_comments]
+    assert len(bodies) == total  # no duplicates
+    assert all("Incomplete publication" not in body for body in bodies)
+    assert sum("<!-- mistral-review-summary:v1" in body for body in bodies) == 1
+
+
+async def test_e2e_empty_added_file_is_excluded_and_forces_inconclusive(fake_session, monkeypatch):
+    """F2: empty decoded content is not reviewable material, key presence is not enough."""
+    fake_session.pr["changed_files"] = 1
+    fake_session.files = [{"filename": "src/empty.py", "status": "added", "additions": 0, "deletions": 0, "patch": ""}]
+    # Empty Base64 decodes to empty content.
+    fake_session.contents = {"src/empty.py": {"type": "file", "encoding": "base64", "content": ""}}
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    file = context.files[0]
+    assert file.context_included is False
+    assert file.content_included is False
+    assert file.skip_reason == "no diff patch; content is empty"
+    assert analyzed.verdict == "inconclusive"
+    assert "**Verdict: INCONCLUSIVE**" in bodies[0]
+    assert "**Coverage: 0/1 files reviewed**" in bodies[0]
+    assert "- `src/empty.py` — no diff patch; content is empty" in bodies[0]
+
+
+async def test_e2e_invalid_base64_content_is_unreadable(fake_session, monkeypatch):
+    """F2: invalid Base64 is unreadable content, distinct from empty content."""
+    fake_session.pr["changed_files"] = 1
+    fake_session.files = [
+        {"filename": "src/broken.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""}
+    ]
+    fake_session.contents = {"src/broken.py": {"type": "file", "encoding": "base64", "content": "!!!invalid!!!"}}
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    file = context.files[0]
+    assert file.context_included is False
+    assert file.skip_reason == "no diff patch; content unreadable"
+    assert analyzed.verdict == "inconclusive"
+    assert "- `src/broken.py` — no diff patch; content unreadable" in bodies[0]
+
+
+async def test_e2e_whitespace_only_content_without_patch_is_excluded(fake_session, monkeypatch):
+    """F2: whitespace-only content without a real patch is not material."""
+    fake_session.pr["changed_files"] = 1
+    fake_session.files = [
+        {"filename": "src/blank.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""}
+    ]
+    fake_session.contents = {"src/blank.py": content_payload("   \n\t  \n")}
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    file = context.files[0]
+    assert file.context_included is False
+    assert file.skip_reason == "no diff patch; content is empty"
+    assert analyzed.verdict == "inconclusive"
+    assert "- `src/blank.py` — no diff patch; content is empty" in bodies[0]
+
+
+async def test_e2e_binary_content_is_unreadable(fake_session, monkeypatch):
+    """F2: binary content (NUL bytes) is unreadable, not empty."""
+    fake_session.pr["changed_files"] = 1
+    fake_session.files = [
+        {"filename": "assets/logo.png", "status": "added", "additions": 0, "deletions": 0, "patch": ""}
+    ]
+    fake_session.contents = {
+        "assets/logo.png": {
+            "type": "file",
+            "encoding": "base64",
+            "content": base64.b64encode(b"\x00\x01\x02").decode(),
+        }
+    }
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    file = context.files[0]
+    assert file.context_included is False
+    assert file.skip_reason == "no diff patch; content unreadable"
+    assert analyzed.verdict == "inconclusive"
+    assert "- `assets/logo.png` — no diff patch; content unreadable" in bodies[0]
+
+
+async def test_e2e_deleted_file_with_valid_patch_is_reviewable(fake_session, monkeypatch):
+    """F2: a deleted file's patch is material even though its content is gone."""
+    fake_session.pr["changed_files"] = 1
+    fake_session.files = [
+        {
+            "filename": "src/old.py",
+            "status": "removed",
+            "additions": 0,
+            "deletions": 2,
+            "patch": "@@ -1,2 +0,0 @@\n-old one\n-old two",
+        }
+    ]
+    fake_session.contents = {}  # a removed file has no content at the head SHA
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    file = context.files[0]
+    assert file.patch_available is True
+    assert file.context_included is True
+    assert file.content_included is False
+    assert file.skip_reason == ""
+    assert "-old one" in context.context_text
+    assert analyzed.verdict == "patch_correct"  # not forced: the patch is material
+    assert "**Verdict: OK**" in bodies[0]
+
+
+async def test_e2e_content_not_collected_reason(fake_session, monkeypatch):
+    """F2: files beyond MAX_CONTEXT_FILES without a patch get an accurate reason."""
+    fake_session.pr["changed_files"] = 2
+    fake_session.files = [
+        {
+            "filename": "src/patched.py",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n+x",
+        },
+        {"filename": "src/bare.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""},
+    ]
+    fake_session.contents = {"src/patched.py": content_payload("x\n")}
+    plan = make_plan(max_context_files=1)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    by_path = {file.path: file for file in context.files}
+    assert by_path["src/patched.py"].context_included is True
+    assert by_path["src/bare.py"].context_included is False
+    assert by_path["src/bare.py"].skip_reason == "no diff patch; content not collected"
+    assert analyzed.verdict == "patch_correct"  # one reviewable file remains
+    assert "- `src/bare.py` — no diff patch; content not collected" in bodies[0]

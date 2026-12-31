@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mistralai.workflows as workflows
 from mistralai.workflows.plugins.triggers import github
@@ -30,18 +30,23 @@ from .models import (
 )
 from .prioritize import (
     SKIP_REASON_BUDGET,
-    SKIP_REASON_NO_MATERIAL,
+    SKIP_REASON_CONTENT_EMPTY,
+    SKIP_REASON_CONTENT_NOT_COLLECTED,
+    SKIP_REASON_CONTENT_UNREADABLE,
     fit_within_budget,
     prioritize_files,
 )
 from .review import (
+    MAX_COMMENT_BYTES,
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
+    parse_summary_part_marker,
     render_finding,
+    render_incomplete_notice,
     render_prompt,
     render_status_comment,
-    render_summary,
+    render_summary_parts,
     status_marker,
     summary_marker,
     validate_analysis,
@@ -177,6 +182,16 @@ async def _optional_content(
     return decode_github_content(payload, max_chars)
 
 
+def _has_patch_material(patch: str) -> bool:
+    """A patch is reviewable material only when it carries actual change lines.
+
+    Key presence is not enough: an empty or header-only patch gives the model
+    nothing to review, while a deleted file's patch (only ``-`` lines) is real
+    material even though its current content is empty.
+    """
+    return any(line[:1] in {"+", "-"} for line in patch.splitlines())
+
+
 async def _list_changed_files(
     session: GitHubSession,
     plan: ReviewPlan,
@@ -222,7 +237,7 @@ async def _list_changed_files(
                     additions=additions if isinstance(additions, int) else 0,
                     deletions=deletions if isinstance(deletions, int) else 0,
                     new_line_ranges=parse_new_line_ranges(patch),
-                    patch_available=bool(patch),
+                    patch_available=_has_patch_material(patch),
                 )
             )
             patches[path] = patch
@@ -311,12 +326,15 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             coverage.append("AGENTS.md was truncated to fit the file budget.")
 
         contents: dict[str, str] = {}
+        content_unreadable: set[str] = set()
+        content_fetched: set[str] = set()
         if len(files) > config.max_context_files:
             coverage.append(
                 f"Current file content was collected for at most {config.max_context_files} files; "
                 "other files have patch context only."
             )
         for file in files[: config.max_context_files]:
+            content_fetched.add(file.path)
             decoded = await _optional_content(
                 session,
                 target.repository,
@@ -325,6 +343,7 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
                 config.max_file_chars,
             )
             if decoded is None:
+                content_unreadable.add(file.path)
                 coverage.append(
                     f"Current content of {file.path} was omitted because it was too large, binary or unreadable."
                 )
@@ -375,12 +394,14 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
         )
 
         # Build every file section up front so the budget is enforced
-        # deterministically. Files without exploitable material (no diff patch
-        # and no readable content) are excluded outright with their real
-        # reason. When the whole diff fits, files keep their GitHub API order
-        # and the context is byte-identical to the single-pass behavior.
-        # Otherwise the highest-priority files enter the budget first, each
-        # tried with its full section and then with the diff patch alone.
+        # deterministically. Reviewable material is determined from actual
+        # content, not key presence: a file needs a patch with real change
+        # lines or non-whitespace decoded content. Files with neither are
+        # excluded outright with an accurate reason. When the whole diff fits,
+        # files keep their GitHub API order and the context is byte-identical
+        # to the single-pass behavior. Otherwise the highest-priority files
+        # enter the budget first, each tried with its full section and then
+        # with the diff patch alone.
         sections: dict[str, str] = {}
         fallbacks: dict[str, str] = {}
         outcomes: dict[str, ChangedFile] = {}
@@ -388,21 +409,28 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
         for file in files:
             patch = patches.get(file.path, "")
             content = contents.get(file.path, "")
-            has_content = file.path in contents
-            if not patch and not has_content:
+            has_patch = _has_patch_material(patch)
+            has_content = bool(content.strip())
+            if not has_patch and not has_content:
                 excluded += 1
-                outcomes[file.path] = file.model_copy(update={"skip_reason": SKIP_REASON_NO_MATERIAL})
+                if file.path in content_unreadable:
+                    reason = SKIP_REASON_CONTENT_UNREADABLE
+                elif file.path in content_fetched:
+                    reason = SKIP_REASON_CONTENT_EMPTY
+                else:
+                    reason = SKIP_REASON_CONTENT_NOT_COLLECTED
+                outcomes[file.path] = file.model_copy(update={"skip_reason": reason})
                 continue
             header = [
                 f"## File: {file.path}",
                 f"Status: {file.status}; additions: {file.additions}; deletions: {file.deletions}",
                 "",
                 "### Diff patch",
-                patch or "(patch unavailable; do not invent changed line numbers)",
+                patch if has_patch else "(patch unavailable; do not invent changed line numbers)",
             ]
             if has_content:
                 sections[file.path] = "\n".join(header + ["", "### Current file content at head SHA", content])
-                if patch:
+                if has_patch:
                     fallbacks[file.path] = "\n".join(header)
             else:
                 sections[file.path] = "\n".join(header)
@@ -430,7 +458,7 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             outcomes[file.path] = file.model_copy(
                 update={
                     "context_included": True,
-                    "content_included": file.path in contents and not used_fallback,
+                    "content_included": bool(contents.get(file.path, "").strip()) and not used_fallback,
                 }
             )
             if used_fallback:
@@ -674,6 +702,7 @@ async def _update_status_comment(
         input.error,
         now=datetime.now(UTC),
     )
+    _ensure_comment_size(body)
     if state.status_comment_id is None:
         payload = await session.post_json(
             f"/repos/{repo_path}/issues/{target.pr_number}/comments",
@@ -734,6 +763,113 @@ async def review_status(input: ReviewStatusInput) -> ReviewStatusState:
             _log_status_failure(input.status, error)
 
 
+def _ensure_comment_size(body: str) -> None:
+    """Hard guard: no comment body may exceed GitHub's IssueComment limit.
+
+    Rendering keeps every body at or below the safe byte budget, so this never
+    triggers in practice; if it does, publication fails loudly instead of
+    silently truncating content.
+    """
+    if len(body.encode("utf-8")) > MAX_COMMENT_BYTES:
+        raise workflows.WorkflowError("comment_too_large", non_retryable=True)
+
+
+async def _publish_summary_parts(
+    session: GitHubSession,
+    plan: ReviewPlan,
+    parts: list[str],
+    result: PublicationResult,
+) -> None:
+    """Publish the summary as one comment or as idempotent split parts.
+
+    Part 1 carries the classic summary marker, reusing the existing
+    find-or-update idempotency; every part of a split report also carries a
+    part marker with its index and the total count. Parts 2..N are posted
+    first so part 1 can carry an explicit notice when a part failed, and
+    stale parts from a previously larger report are deleted afterwards.
+    """
+    target = plan.target
+    config = plan.config
+    repo_path = repository_path(target.repository)
+    comments_path = f"/repos/{repo_path}/issues/{target.pr_number}/comments"
+    total = len(parts)
+    marker = summary_marker(target.mode)
+
+    existing = await _list_comments(session, comments_path)
+    existing = [comment for comment in existing if _is_bot_comment(comment, config)]
+    main = next((comment for comment in existing if marker in _string(comment, "body")), None)
+    part_comments: dict[int, dict[str, Any]] = {}
+    for comment in existing:
+        index = parse_summary_part_marker(_string(comment, "body"), target.mode)
+        if index is not None and index not in part_comments:
+            part_comments[index] = comment
+
+    targets: dict[int, dict[str, Any] | None] = {}
+    for index in range(1, total + 1):
+        targets[index] = (main or part_comments.get(1)) if index == 1 else part_comments.get(index)
+
+    failures: list[int] = []
+    outcomes: dict[int, Literal["created", "updated", "existing"]] = {}
+
+    async def post_part(index: int, body: str) -> None:
+        _ensure_comment_size(body)
+        current = targets[index]
+        try:
+            if current is None:
+                await session.post_json(comments_path, {"body": body})
+                outcomes[index] = "created"
+                return
+            comment_id = current.get("id")
+            if not isinstance(comment_id, int):
+                raise workflows.WorkflowError("github_comment_id_missing", non_retryable=True)
+            if _string(current, "body") == body:
+                outcomes[index] = "existing"
+                return
+            await session.patch_json(
+                f"/repos/{repo_path}/issues/comments/{comment_id}",
+                {"body": body},
+            )
+            outcomes[index] = "updated"
+        except workflows.WorkflowError as error:
+            message = getattr(error, "message", str(error))
+            failures.append(index)
+            if len(result.notes) < 50:
+                result.notes.append(
+                    f"Summary part {index}/{total} could not be published ({message}); the report is incomplete."
+                )
+
+    # Parts 2..N first, so part 1 can state explicitly when the report is incomplete.
+    for index in range(2, total + 1):
+        await post_part(index, parts[index - 1])
+    first_body = parts[0]
+    if failures:
+        first_body = first_body + "\n\n" + render_incomplete_notice(failures, total)
+    await post_part(1, first_body)
+
+    # Remove stale parts left over from a previously larger report, and any
+    # orphaned part comment that was not the target chosen for its index.
+    targeted = {id(comment) for comment in targets.values() if comment is not None}
+    for index, comment in part_comments.items():
+        if index <= total and id(comment) in targeted:
+            continue
+        comment_id = comment.get("id")
+        if not isinstance(comment_id, int):
+            continue
+        try:
+            await session.delete_comment(target.repository, comment_id)
+        except workflows.WorkflowError as error:
+            message = getattr(error, "message", str(error))
+            if len(result.notes) < 50:
+                result.notes.append(f"Stale summary part {index} could not be deleted ({message}).")
+
+    if failures:
+        result.summary_status = "partial"
+    else:
+        outcome = outcomes.get(1)
+        result.summary_status = outcome if outcome is not None else "created"
+    result.summary_parts = total
+
+
 @workflows.activity(
     name="mistral_review-publish",
     start_to_close_timeout=timedelta(minutes=5),
@@ -772,10 +908,12 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                     result.inline_existing += 1
                     continue
                 try:
+                    body = render_finding(finding, marker)
+                    _ensure_comment_size(body)
                     await session.post_json(
                         f"/repos/{repo_path}/pulls/{target.pr_number}/comments",
                         {
-                            "body": render_finding(finding, marker),
+                            "body": body,
                             "commit_id": input.head_sha,
                             "path": finding.path,
                             "line": finding.line,
@@ -795,38 +933,8 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 result.inline_created += 1
 
         if config.post_summary:
-            body = render_summary(plan, input.head_sha, analysis, result.notes, files=input.files)
-            marker = summary_marker(target.mode)
-            existing = await _list_comments(
-                session,
-                f"/repos/{repo_path}/issues/{target.pr_number}/comments",
-            )
-            existing = [comment for comment in existing if _is_bot_comment(comment, config)]
-            current = next(
-                (comment for comment in existing if marker in _string(comment, "body")),
-                None,
-            )
-            if current is None:
-                await session.post_json(
-                    f"/repos/{repo_path}/issues/{target.pr_number}/comments",
-                    {"body": body},
-                )
-                result.summary_status = "created"
-            else:
-                comment_id = current.get("id")
-                if not isinstance(comment_id, int):
-                    raise workflows.WorkflowError(
-                        "github_comment_id_missing",
-                        non_retryable=True,
-                    )
-                if _string(current, "body") == body:
-                    result.summary_status = "existing"
-                else:
-                    await session.patch_json(
-                        f"/repos/{repo_path}/issues/comments/{comment_id}",
-                        {"body": body},
-                    )
-                    result.summary_status = "updated"
+            parts = render_summary_parts(plan, input.head_sha, analysis, result.notes, files=input.files)
+            await _publish_summary_parts(session, plan, parts, result)
         return result
     finally:
         await session.close()

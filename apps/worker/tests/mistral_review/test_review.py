@@ -13,17 +13,22 @@ from worker.workflows.mistral_review.models import (
     ReviewTarget,
 )
 from worker.workflows.mistral_review.review import (
+    COMMENT_SAFE_BYTES,
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
+    parse_summary_part_marker,
     render_file_coverage,
     render_finding,
+    render_incomplete_notice,
     render_prompt,
     render_status_comment,
     render_summary,
+    render_summary_parts,
     sanitize_text,
     status_marker,
     summary_marker,
+    summary_part_marker,
     validate_analysis,
 )
 
@@ -380,14 +385,14 @@ def test_file_coverage_without_budget_skips_omits_the_budget_explanation():
         changed_file(
             path="assets/logo.png",
             context_included=False,
-            skip_reason="no diff patch or readable content available",
+            skip_reason="no diff patch; content unreadable",
         ),
     ]
 
     lines = render_file_coverage(files, config)
 
     assert lines[0] == "**File coverage: 1 of 2 files reviewed, 1 skipped.**"
-    assert "- `assets/logo.png` — no diff patch or readable content available" in lines
+    assert "- `assets/logo.png` — no diff patch; content unreadable" in lines
 
 
 def test_file_coverage_falls_back_to_a_generic_reason():
@@ -474,3 +479,58 @@ def test_summary_shows_coverage_on_the_verdict_line_only_when_files_were_skipped
         in partial_body
     )
     assert "#### File coverage" in partial_body
+
+
+def test_summary_part_marker_format_and_validation():
+    marker = summary_part_marker("general", 2, 3)
+    assert marker == '<!-- mistral-review-summary-part:v1 {"mode":"general","part":2,"parts":3} -->'
+    assert parse_summary_part_marker(marker, "general") == 2
+    assert parse_summary_part_marker(marker, "security") is None
+    assert parse_summary_part_marker("no marker here", "general") is None
+    with pytest.raises(ValueError, match="mode"):
+        summary_part_marker("other", 1, 1)
+    with pytest.raises(ValueError, match="part"):
+        summary_part_marker("general", 0, 3)
+    with pytest.raises(ValueError, match="part"):
+        summary_part_marker("general", 4, 3)
+
+
+def test_render_summary_parts_passthrough_when_within_budget():
+    plan = status_plan()
+    result = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
+    files = [changed_file()]
+    parts = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert parts == [render_summary(plan, STATUS_SHA, result, [], files=files)]
+
+
+def test_render_summary_parts_splits_oversized_report_with_full_paths():
+    plan = status_plan()
+    files = [
+        changed_file(
+            path=f"src/{'p' * 190}/file-{index:04d}.py",
+            context_included=False,
+            skip_reason="over context budget",
+        )
+        for index in range(300)
+    ]
+    result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    parts = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+
+    assert len(parts) >= 2
+    for part in parts:
+        assert len(part.encode("utf-8")) <= COMMENT_SAFE_BYTES
+        assert "mistral-review-summary-part:v1" in part
+    # Full paths are never truncated, even beyond the old 200-char cap.
+    longest = files[-1].path
+    assert len(longest) > 200
+    assert any(longest in part for part in parts)
+    assert sum("<!-- mistral-review-summary:v1" in part for part in parts) == 1
+
+
+def test_render_incomplete_notice_lists_failed_parts():
+    notice = render_incomplete_notice([2, 5], 7)
+    assert "part(s) 2, 5 of 7" in notice
+    assert "incomplete" in notice
+    long_notice = render_incomplete_notice(list(range(2, 300)), 300)
+    assert "and 288 more" in long_notice
