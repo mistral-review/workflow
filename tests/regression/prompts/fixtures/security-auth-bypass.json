@@ -39,6 +39,7 @@
             "403",
             "forbidden"
           ],
+          "min_keyword_matches": 2,
           "cwe": "CWE-862"
         },
         "description": "Admin-only endpoint lost its is_admin authorization check"

@@ -37,6 +37,7 @@
             "parameteriz",
             "concatenat"
           ],
+          "min_keyword_matches": 2,
           "cwe": "CWE-89"
         },
         "description": "User-controlled username is interpolated directly into SQL query string"

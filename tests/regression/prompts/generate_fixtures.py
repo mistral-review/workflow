@@ -128,6 +128,7 @@ def list_users(conn):
                     "kind": "injection",
                     "match": {
                         "keywords": ["sql", "injection", "query", "interpolat", "parameteriz", "concatenat"],
+                        "min_keyword_matches": 2,
                         "cwe": "CWE-89",
                     },
                     "description": "User-controlled username is interpolated directly into SQL query string",
@@ -224,6 +225,7 @@ def charge_customer(amount_cents):
                     "kind": "secrets",
                     "match": {
                         "keywords": ["secret", "key", "hardcod", "credential", "api key", "environment"],
+                        "min_keyword_matches": 2,
                         "cwe": "CWE-798",
                     },
                     "description": "API key hardcoded in source code instead of read from environment",
@@ -329,6 +331,7 @@ def delete_user(user_id):
                             "403",
                             "forbidden",
                         ],
+                        "min_keyword_matches": 2,
                         "cwe": "CWE-862",
                     },
                     "description": "Admin-only endpoint lost its is_admin authorization check",
@@ -630,7 +633,8 @@ def fixture_null_dereference() -> dict:
                     "line": deref_line,
                     "kind": "null-dereference",
                     "match": {
-                        "keywords": ["null", "none", "attribute", "dereference", "check", "guard"],
+                        "keywords": ["null", "none", "attribute", "dereference", "order"],
+                        "min_keyword_matches": 2,
                     },
                     "description": "Null check on order removed before accessing order.items",
                 }
@@ -713,7 +717,8 @@ def read_report(path):
                     "line": open_line,
                     "kind": "resource-leak",
                     "match": {
-                        "keywords": ["file", "handle", "close", "leak", "context manager", "with", "resource"],
+                        "keywords": ["file", "handle", "close", "leak", "context manager", "resource"],
+                        "min_keyword_matches": 2,
                     },
                     "description": "File opened without context manager; handle leaks if json.dump raises",
                 }
@@ -807,7 +812,8 @@ def sync_records(records):
                     "line": except_line,
                     "kind": "error-handling",
                     "match": {
-                        "keywords": ["except", "swallow", "silent", "pass", "error", "logging", "bare"],
+                        "keywords": ["except", "swallow", "silent", "logging", "bare"],
+                        "min_keyword_matches": 2,
                     },
                     "description": "Bare except with pass silently swallows all exceptions",
                 }

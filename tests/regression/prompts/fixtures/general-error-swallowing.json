@@ -33,11 +33,10 @@
             "except",
             "swallow",
             "silent",
-            "pass",
-            "error",
             "logging",
             "bare"
-          ]
+          ],
+          "min_keyword_matches": 2
         },
         "description": "Bare except with pass silently swallows all exceptions"
       }

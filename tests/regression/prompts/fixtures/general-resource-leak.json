@@ -35,9 +35,9 @@
             "close",
             "leak",
             "context manager",
-            "with",
             "resource"
-          ]
+          ],
+          "min_keyword_matches": 2
         },
         "description": "File opened without context manager; handle leaks if json.dump raises"
       }

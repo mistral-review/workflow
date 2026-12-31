@@ -34,9 +34,9 @@
             "none",
             "attribute",
             "dereference",
-            "check",
-            "guard"
-          ]
+            "order"
+          ],
+          "min_keyword_matches": 2
         },
         "description": "Null check on order removed before accessing order.items"
       }
