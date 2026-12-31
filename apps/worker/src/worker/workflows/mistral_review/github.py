@@ -223,14 +223,6 @@ class GitHubSession:
             expected=(204, 404),
         )
 
-    async def delete_comment(self, repository: str, comment_id: int) -> None:
-        """Delete an issue comment (used to clean up stale summary parts)."""
-        await self.request(
-            "DELETE",
-            f"/repos/{repository_path(repository)}/issues/comments/{comment_id}",
-            expected=(204, 404),
-        )
-
 
 def repository_path(repository: str) -> str:
     return quote(repository, safe="/")

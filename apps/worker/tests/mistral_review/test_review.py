@@ -15,24 +15,23 @@ from worker.workflows.mistral_review.models import (
 )
 from worker.workflows.mistral_review.review import (
     COMMENT_SAFE_BYTES,
+    MAX_SUMMARY_PARTS,
+    PART_LINK_PLACEHOLDER,
     finding_location_error,
     finding_marker,
     parse_new_line_ranges,
-    parse_pending_marker,
+    parse_part_links,
     parse_summary_part_marker,
-    parse_superseded_markers,
     render_file_coverage,
     render_finding,
     render_incomplete_notice,
+    render_part_links,
     render_prompt,
     render_status_comment,
     render_summary,
     render_summary_parts,
     sanitize_text,
-    set_pending_marker,
-    set_superseded_markers,
     status_marker,
-    strip_pub_markers,
     summary_marker,
     summary_part_marker,
     validate_analysis,
@@ -509,8 +508,10 @@ def test_render_summary_parts_passthrough_when_within_budget():
     plan = status_plan()
     result = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
     files = [changed_file()]
-    parts, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
-    assert parts == [render_summary(plan, STATUS_SHA, result, [], files=files)]
+    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert main_template == render_summary(plan, STATUS_SHA, result, [], files=files)
+    assert secondary == []
+    assert PART_LINK_PLACEHOLDER not in main_template
     assert re.fullmatch(r"[0-9a-f]{16}", revision)
 
 
@@ -526,19 +527,24 @@ def test_render_summary_parts_splits_oversized_report_with_full_paths():
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    parts, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
 
-    assert len(parts) >= 2
+    assert len(secondary) >= 1
     assert re.fullmatch(r"[0-9a-f]{16}", revision)
-    for part in parts:
-        assert len(part.encode("utf-8")) <= COMMENT_SAFE_BYTES
-        assert "mistral-review-summary-part:v1" in part
-        assert f'"revision":"{revision}"' in part
+    assert PART_LINK_PLACEHOLDER in main_template
+    total = 1 + len(secondary)
+    assert total <= MAX_SUMMARY_PARTS
+    for body in [main_template, *secondary]:
+        assert len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES
+    for index, body in enumerate(secondary, start=2):
+        assert "mistral-review-summary-part:v1" in body
+        assert f'"revision":"{revision}"' in body
+        assert parse_summary_part_marker(body, "general") == (revision, index)
     # Full paths are never truncated, even beyond the old 200-char cap.
     longest = files[-1].path
     assert len(longest) > 200
-    assert any(longest in part for part in parts)
-    assert sum("<!-- mistral-review-summary:v1" in part for part in parts) == 1
+    assert any(longest in body for body in [main_template, *secondary])
+    assert sum("<!-- mistral-review-summary:v1" in body for body in [main_template, *secondary]) == 1
 
 
 def test_render_summary_parts_revision_identity_tracks_content():
@@ -554,16 +560,16 @@ def test_render_summary_parts_revision_identity_tracks_content():
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    parts_a, revision_a = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
-    parts_b, revision_b = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    main_a, secondary_a, revision_a = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    main_b, secondary_b, revision_b = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
     assert revision_a == revision_b
-    assert parts_a == parts_b
+    assert (main_a, secondary_a) == (main_b, secondary_b)
 
     other = ReviewAnalysis(verdict="patch_incorrect", summary="Looks good.", findings=[])
-    _, revision_c = render_summary_parts(plan, STATUS_SHA, other, [], files=files)
+    _, _, revision_c = render_summary_parts(plan, STATUS_SHA, other, [], files=files)
     assert revision_c != revision_a
 
-    _, revision_d = render_summary_parts(plan, "def789", result, [], files=files)
+    _, _, revision_d = render_summary_parts(plan, "def789", result, [], files=files)
     assert revision_d != revision_a
 
 
@@ -575,31 +581,30 @@ def test_render_incomplete_notice_lists_failed_parts():
     assert "and 288 more" in long_notice
 
 
-def test_pending_and_superseded_markers_roundtrip():
-    body = "report content"
-    claimed = set_pending_marker(body, "abc123def456")
-    assert parse_pending_marker(claimed) == "abc123def456"
-    assert parse_pending_marker(body) is None
-    assert set_pending_marker(claimed, None) == body
-
-    with_sup = set_superseded_markers(body, ["aaa111", "bbb222"])
-    assert parse_superseded_markers(with_sup) == ["aaa111", "bbb222"]
-    assert parse_superseded_markers(body) == []
-    assert set_superseded_markers(with_sup, []) == body
-
-    assert strip_pub_markers(claimed) == body
-    assert strip_pub_markers(with_sup) == body
+def test_part_links_render_and_parse_roundtrip():
+    selected = {2: 101, 3: 102}
+    rendered = render_part_links(selected, 3)
+    assert rendered == "- [Part 2/3](#issuecomment-101)\n- [Part 3/3](#issuecomment-102)"
+    assert parse_part_links(rendered) == selected
+    assert parse_part_links("no links here") == {}
+    assert render_part_links({}, 3) == ""
 
 
-def test_pub_markers_coexist_with_part_markers():
-    part = summary_part_marker("general", "abc123def456", 1, 2)
-    combined = set_superseded_markers(set_pending_marker(part + "\n\ncontent", "abc123def456"), ["old1rev"])
-    assert parse_pending_marker(combined) == "abc123def456"
-    assert parse_superseded_markers(combined) == ["old1rev"]
-    assert parse_summary_part_marker(combined, "general") == ("abc123def456", 1)
-    assert strip_pub_markers(combined) == part + "\n\ncontent"
-    # Replacing the pending claim keeps the rest of the body intact.
-    reclaimed = set_pending_marker(combined, "fff000aaa111")
-    assert parse_pending_marker(reclaimed) == "fff000aaa111"
-    assert parse_superseded_markers(reclaimed) == ["old1rev"]
-    assert parse_summary_part_marker(reclaimed, "general") == ("abc123def456", 1)
+def test_part_links_embedded_in_main_template():
+    plan = status_plan()
+    files = [
+        changed_file(
+            path=f"src/{'p' * 190}/file-{index:04d}.py",
+            context_included=False,
+            skip_reason="over context budget",
+        )
+        for index in range(300)
+    ]
+    result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    main_template, secondary, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert PART_LINK_PLACEHOLDER in main_template
+    links = render_part_links({2: 555}, 1 + len(secondary))
+    final = main_template.replace(PART_LINK_PLACEHOLDER, links)
+    assert PART_LINK_PLACEHOLDER not in final
+    assert parse_part_links(final) == {2: 555}
+    assert len(final.encode("utf-8")) <= COMMENT_SAFE_BYTES

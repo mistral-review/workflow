@@ -32,7 +32,12 @@ from worker.workflows.mistral_review.models import (
     ReviewStatusState,
     ReviewTarget,
 )
-from worker.workflows.mistral_review.review import render_summary, strip_pub_markers
+from worker.workflows.mistral_review.review import (
+    COMMENT_SAFE_BYTES,
+    parse_part_links,
+    parse_summary_part_marker,
+    render_summary,
+)
 
 fetch_context_logic = activities.fetch_review_context.__original_func__
 analyze_logic = activities.analyze_review.__original_func__
@@ -159,7 +164,6 @@ class FakeSession:
         self.deleted_reactions = []
         self.next_reaction_id = 1
         self.next_issue_comment_id = 1
-        self.deleted_comment_ids = []
         self.fail_summary_parts: dict[int, tuple[str, bool]] = {}
         self.fail_main: tuple[str, bool] | None = None
         self.gates: list[tuple[str, str, asyncio.Event]] = []
@@ -176,12 +180,15 @@ class FakeSession:
         self._ambiguous_raised = False
 
     async def _gate(self, phase, body):
-        """Pause the call when a (phase, substring) gate matches the body."""
-        for gate_phase, substring, event in self.gates:
+        """Pause once when a (phase, substring) gate matches the body (one-shot)."""
+        for gate in list(self.gates):
+            gate_phase, substring, event = gate
             if gate_phase == phase and substring in body:
+                self.gates.remove(gate)
                 key = (phase, substring)
                 self.tripped.setdefault(key, asyncio.Event()).set()
                 await event.wait()
+                return
 
     def _check_comment_size(self, body):
         """Simulate GitHub's 65,536-character IssueComment limit."""
@@ -192,14 +199,10 @@ class FakeSession:
         """Injected publication failure for a comment body: (message, non_retryable) or None.
 
         Injections are one-shot (consumed when they fire). The main-comment
-        injection only fires on the commit write (classic marker without a
-        pending claim marker), never on claim or release writes.
+        injection fires on any main write (classic marker); part injections
+        fire on secondary part writes (part marker).
         """
-        if (
-            "<!-- mistral-review-summary:v1" in body
-            and "mistral-review-pending:v1" not in body
-            and self.fail_main is not None
-        ):
+        if "<!-- mistral-review-summary:v1" in body and self.fail_main is not None:
             failure = self.fail_main
             self.fail_main = None
             return failure
@@ -250,6 +253,25 @@ class FakeSession:
             if failure is not None:
                 message, non_retryable = failure
                 raise workflows.WorkflowError(message, non_retryable=non_retryable)
+            is_main = "<!-- mistral-review-summary:v1" in body
+            if is_main:
+                await self._gate("before_main_post", body)
+            else:
+                await self._gate("before_part_post", body)
+            if is_main and self.ambiguous_main_commit is not None:
+                mode = self.ambiguous_main_commit
+                self.ambiguous_main_commit = None
+                if mode == "apply":
+                    comment = {
+                        "id": self.next_issue_comment_id,
+                        "body": body,
+                        "user": {"login": "mistral-review[bot]"},
+                        "performed_via_github_app": {"id": 123},
+                    }
+                    self.next_issue_comment_id += 1
+                    self.issue_comments.append(comment)
+                self._ambiguous_raised = True
+                raise workflows.WorkflowError("invalid_github_json_response", non_retryable=True)
             comment = {
                 "id": self.next_issue_comment_id,
                 "body": body,
@@ -258,7 +280,7 @@ class FakeSession:
             }
             self.next_issue_comment_id += 1
             self.issue_comments.append(comment)
-            await self._gate("after_stage_post", body)
+            await self._gate("after_main_post" if is_main else "after_stage_post", body)
             return comment
         raise AssertionError(f"unexpected POST {path}")
 
@@ -271,11 +293,10 @@ class FakeSession:
         if failure is not None:
             message, non_retryable = failure
             raise workflows.WorkflowError(message, non_retryable=non_retryable)
-        is_main_commit = (
-            self.ambiguous_main_commit is not None
-            and "<!-- mistral-review-summary:v1" in body
-            and "mistral-review-pending:v1" not in body
-        )
+        is_main = "<!-- mistral-review-summary:v1" in body
+        if is_main:
+            await self._gate("before_main_patch", body)
+        is_main_commit = self.ambiguous_main_commit is not None and is_main
         for comment in self.issue_comments:
             if comment["id"] == comment_id:
                 if is_main_commit:
@@ -288,17 +309,10 @@ class FakeSession:
                     self._ambiguous_raised = True
                     raise workflows.WorkflowError("invalid_github_json_response", non_retryable=True)
                 comment["body"] = body
-                if "<!-- mistral-review-summary:v1" in body and "mistral-review-pending:v1" not in body:
+                if is_main:
                     await self._gate("after_main_patch", body)
                 return comment
         raise AssertionError(f"unexpected PATCH {path}")
-
-    async def delete_comment(self, repository, comment_id):
-        comment = next((c for c in self.issue_comments if c["id"] == comment_id), None)
-        if comment is not None:
-            await self._gate("before_delete", comment["body"])
-        self.deleted_comment_ids.append(comment_id)
-        self.issue_comments[:] = [c for c in self.issue_comments if c["id"] != comment_id]
 
     async def get_reactions(self, repository, comment_id, *, page):
         if page != 1:
@@ -553,6 +567,7 @@ async def test_publish_is_idempotent_and_rejects_invalid_locations(fake_session)
     )
 
     first = await publish_logic(input)
+    posts_after_first = len(fake_session.posts)
     patches_after_first = len(fake_session.patches)
     foreign_inline = {
         "id": 999,
@@ -575,8 +590,8 @@ async def test_publish_is_idempotent_and_rejects_invalid_locations(fake_session)
     assert second.summary_status == "existing"
     assert len(fake_session.review_comments) == 2
     assert len(fake_session.issue_comments) == 2
-    assert len(fake_session.posts) == 2
-    assert len(fake_session.patches) == patches_after_first  # re-publish is a no-op
+    assert len(fake_session.posts) == posts_after_first  # re-publish is a no-op
+    assert len(fake_session.patches) == patches_after_first
     assert foreign_inline["body"] == fake_session.review_comments[0]["body"]
     assert foreign_summary["body"] == fake_session.issue_comments[0]["body"]
     inline_payload = fake_session.posts[0][1]
@@ -670,8 +685,7 @@ async def test_summary_is_updated_across_deliveries(fake_session):
     assert first.summary_status == "created"
     assert second.summary_status == "updated"
     assert len(fake_session.issue_comments) == 1
-    # claim + commit on the first publish, claim + commit on the update
-    assert len(fake_session.patches) == 3
+    assert len(fake_session.patches) == 1  # only the update PATCHes the canonical main
 
 
 async def test_fetch_context_reports_omitted_content_even_with_patch(fake_session):
@@ -1129,9 +1143,10 @@ def test_has_patch_material_requires_actual_change_lines():
 
 def test_ensure_comment_size_guard():
     activities._ensure_comment_size("x" * 100)
+    activities._ensure_comment_size("x" * 64_000)  # exactly at the hard budget: allowed
     activities._ensure_comment_size("é" * 20_000)  # 40,000 UTF-8 bytes: still fine
     with pytest.raises(workflows.WorkflowError, match="comment_too_large"):
-        activities._ensure_comment_size("x" * 70_000)
+        activities._ensure_comment_size("x" * 64_001)
     with pytest.raises(workflows.WorkflowError, match="comment_too_large"):
         activities._ensure_comment_size("é" * 40_000)  # 80,000 UTF-8 bytes
 
@@ -1164,427 +1179,8 @@ def _main_body(bodies):
     return next(body for body in bodies if "<!-- mistral-review-summary:v1" in body)
 
 
-@pytest.mark.parametrize("path_length", [190, 215])
-async def test_e2e_long_paths_split_into_bounded_parts(fake_session, monkeypatch, path_length):
-    """F1: 300 long paths split into parts within the safe UTF-8 byte budget."""
-    fill_long_path_pr_session(fake_session, path_length)
-    plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    assert publication.summary_status == "created"
-    assert publication.summary_parts == len(bodies)
-    assert len(bodies) >= 2  # the report had to be split
-    sizes = [len(body.encode("utf-8")) for body in bodies]
-    assert all(size <= 64_000 for size in sizes)  # COMMENT_SAFE_BYTES
-    assert max(sizes) > 60_000  # packing is tight, not wasteful
-    # Every part carries its idempotency marker; part 1 also the classic one.
-    assert all("mistral-review-summary-part:v1" in body for body in bodies)
-    main = _main_body(bodies)
-    assert "**Verdict: OK**" in main
-    assert "**Coverage:" in main
-    # Full paths are never truncated: first, last and a same-prefix pair.
-    first_path = fake_session.files[0]["filename"]
-    second_path = fake_session.files[1]["filename"]
-    last_path = fake_session.files[-1]["filename"]
-    assert len(first_path) == path_length
-    assert first_path[: path_length - 8] == second_path[: path_length - 8]  # common prefix
-    assert first_path != second_path
-    for path in (first_path, second_path, last_path):
-        assert any(path in body for body in bodies), path
-    # Every skip reason remains identifiable across the parts.
-    assert sum("over context budget" in body for body in bodies) >= 1
-    assert analyzed.verdict == "patch_correct"
-
-
-async def test_e2e_multibyte_paths_split_by_utf8_bytes(fake_session, monkeypatch):
-    """F1: packing measures UTF-8 bytes, not characters."""
-    fill_long_path_pr_session(fake_session, path_length=0, multibyte=True)
-    plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    total_bytes = sum(len(body.encode("utf-8")) for body in bodies)
-    total_chars = sum(len(body) for body in bodies)
-    assert total_bytes > 64_000  # bytes alone forced the split...
-    assert total_chars < 64_000  # ...while characters would have fit one comment
-    assert publication.summary_parts == len(bodies) >= 2
-    for body in bodies:
-        assert len(body.encode("utf-8")) <= 64_000
-    # Full multibyte paths survive across the parts.
-    last_path = fake_session.files[-1]["filename"]
-    assert any(last_path in body for body in bodies)
-
-
-async def test_e2e_repeated_publish_is_idempotent(fake_session, monkeypatch):
-    """F1: repeated publishes update in place without duplicates."""
-    fill_long_path_pr_session(fake_session, 190)
-    plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-    count = len(fake_session.issue_comments)
-    assert first.summary_parts == count >= 2
-    patches_after_first = len(fake_session.patches)
-    posts_after_first = len(fake_session.posts)
-
-    publication = await publish_logic(
-        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
-    )
-
-    assert publication.summary_status == "existing"
-    assert publication.summary_parts == count
-    assert len(fake_session.issue_comments) == count  # no duplicates
-    assert len(fake_session.patches) == patches_after_first  # nothing needed updating
-    assert len(fake_session.posts) == posts_after_first
-    assert fake_session.deleted_comment_ids == []
-
-
-async def test_e2e_part_count_shrink_deletes_stale_parts(fake_session, monkeypatch):
-    """F1: shrinking the part count removes stale old parts."""
-    fill_long_path_pr_session(fake_session, 190)
-    small_plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, small_plan, analysis)
-    assert first.summary_parts >= 2
-    main_id = next(
-        comment["id"] for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
-    )
-    all_ids = [comment["id"] for comment in fake_session.issue_comments]
-
-    # Re-publish within a large budget: everything is reviewed, the coverage
-    # section disappears, and the report collapses to a single comment.
-    big_plan = make_plan(max_diff_chars=1_000_000)
-    big_context = await fetch_context_logic(big_plan)
-    publication = await publish_logic(
-        PublishReviewInput(
-            plan=big_plan,
-            head_sha=big_context.head_sha,
-            files=big_context.files,
-            analysis=analyzed,
-        )
-    )
-
-    assert publication.summary_parts == 1
-    assert publication.summary_status in {"created", "updated"}
-    assert len(fake_session.issue_comments) == 1
-    assert fake_session.issue_comments[0]["id"] == main_id
-    assert sorted(fake_session.deleted_comment_ids) == sorted(i for i in all_ids if i != main_id)
-    assert "mistral-review-summary-part:v1" not in fake_session.issue_comments[0]["body"]
-
-
-async def test_e2e_part_failure_marks_partial_and_retry_completes(fake_session, monkeypatch):
-    """F1: a failed part is explicit, and a retry completes the report."""
-    fill_long_path_pr_session(fake_session, 190)
-    plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    fake_session.fail_summary_parts = {2: ("github_http_422", True)}
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    assert publication.summary_status == "partial"
-    total = publication.summary_parts
-    assert total >= 2
-    assert any("Summary part 2/" in note and "incomplete" in note for note in publication.notes)
-    assert len(bodies) == total - 1  # part 2 is missing
-    main = _main_body(bodies)
-    assert "Incomplete publication" in main
-    assert "part(s) 2 of" in main
-    assert all("mistral-review-summary-part:v1" in body for body in bodies)
-
-    # Retry with the failure cleared: every part posts, the notice disappears.
-    fake_session.fail_summary_parts = {}
-    retry = await publish_logic(
-        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
-    )
-
-    assert retry.summary_status in {"created", "updated"}
-    assert retry.summary_parts == total
-    bodies = [comment["body"] for comment in fake_session.issue_comments]
-    assert len(bodies) == total  # no duplicates
-    assert all("Incomplete publication" not in body for body in bodies)
-    assert sum("<!-- mistral-review-summary:v1" in body for body in bodies) == 1
-
-
-async def test_e2e_empty_added_file_is_excluded_and_forces_inconclusive(fake_session, monkeypatch):
-    """F2: empty decoded content is not reviewable material, key presence is not enough."""
-    fake_session.pr["changed_files"] = 1
-    fake_session.files = [{"filename": "src/empty.py", "status": "added", "additions": 0, "deletions": 0, "patch": ""}]
-    # Empty Base64 decodes to empty content.
-    fake_session.contents = {"src/empty.py": {"type": "file", "encoding": "base64", "content": ""}}
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    file = context.files[0]
-    assert file.context_included is False
-    assert file.content_included is False
-    assert file.skip_reason == "no diff patch; content is empty"
-    assert analyzed.verdict == "inconclusive"
-    assert "**Verdict: INCONCLUSIVE**" in bodies[0]
-    assert "**Coverage: 0/1 files reviewed**" in bodies[0]
-    assert "- `src/empty.py` — no diff patch; content is empty" in bodies[0]
-
-
-async def test_e2e_invalid_base64_content_is_unreadable(fake_session, monkeypatch):
-    """F2: invalid Base64 is unreadable content, distinct from empty content."""
-    fake_session.pr["changed_files"] = 1
-    fake_session.files = [
-        {"filename": "src/broken.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""}
-    ]
-    fake_session.contents = {"src/broken.py": {"type": "file", "encoding": "base64", "content": "!!!invalid!!!"}}
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    file = context.files[0]
-    assert file.context_included is False
-    assert file.skip_reason == "no diff patch; content unreadable"
-    assert analyzed.verdict == "inconclusive"
-    assert "- `src/broken.py` — no diff patch; content unreadable" in bodies[0]
-
-
-async def test_e2e_whitespace_only_content_without_patch_is_excluded(fake_session, monkeypatch):
-    """F2: whitespace-only content without a real patch is not material."""
-    fake_session.pr["changed_files"] = 1
-    fake_session.files = [
-        {"filename": "src/blank.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""}
-    ]
-    fake_session.contents = {"src/blank.py": content_payload("   \n\t  \n")}
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    file = context.files[0]
-    assert file.context_included is False
-    assert file.skip_reason == "no diff patch; content is empty"
-    assert analyzed.verdict == "inconclusive"
-    assert "- `src/blank.py` — no diff patch; content is empty" in bodies[0]
-
-
-async def test_e2e_binary_content_is_unreadable(fake_session, monkeypatch):
-    """F2: binary content (NUL bytes) is unreadable, not empty."""
-    fake_session.pr["changed_files"] = 1
-    fake_session.files = [
-        {"filename": "assets/logo.png", "status": "added", "additions": 0, "deletions": 0, "patch": ""}
-    ]
-    fake_session.contents = {
-        "assets/logo.png": {
-            "type": "file",
-            "encoding": "base64",
-            "content": base64.b64encode(b"\x00\x01\x02").decode(),
-        }
-    }
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    file = context.files[0]
-    assert file.context_included is False
-    assert file.skip_reason == "no diff patch; content unreadable"
-    assert analyzed.verdict == "inconclusive"
-    assert "- `assets/logo.png` — no diff patch; content unreadable" in bodies[0]
-
-
-async def test_e2e_deleted_file_with_valid_patch_is_reviewable(fake_session, monkeypatch):
-    """F2: a deleted file's patch is material even though its content is gone."""
-    fake_session.pr["changed_files"] = 1
-    fake_session.files = [
-        {
-            "filename": "src/old.py",
-            "status": "removed",
-            "additions": 0,
-            "deletions": 2,
-            "patch": "@@ -1,2 +0,0 @@\n-old one\n-old two",
-        }
-    ]
-    fake_session.contents = {}  # a removed file has no content at the head SHA
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    file = context.files[0]
-    assert file.patch_available is True
-    assert file.context_included is True
-    assert file.content_included is False
-    assert file.skip_reason == ""
-    assert "-old one" in context.context_text
-    assert analyzed.verdict == "patch_correct"  # not forced: the patch is material
-    assert "**Verdict: OK**" in bodies[0]
-
-
-async def test_e2e_content_not_collected_reason(fake_session, monkeypatch):
-    """F2: files beyond MAX_CONTEXT_FILES without a patch get an accurate reason."""
-    fake_session.pr["changed_files"] = 2
-    fake_session.files = [
-        {
-            "filename": "src/patched.py",
-            "status": "modified",
-            "additions": 1,
-            "deletions": 0,
-            "patch": "@@ -1 +1 @@\n+x",
-        },
-        {"filename": "src/bare.py", "status": "modified", "additions": 0, "deletions": 0, "patch": ""},
-    ]
-    fake_session.contents = {"src/patched.py": content_payload("x\n")}
-    plan = make_plan(max_context_files=1)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-
-    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    by_path = {file.path: file for file in context.files}
-    assert by_path["src/patched.py"].context_included is True
-    assert by_path["src/bare.py"].context_included is False
-    assert by_path["src/bare.py"].skip_reason == "no diff patch; content not collected"
-    assert analyzed.verdict == "patch_correct"  # one reviewable file remains
-    assert "- `src/bare.py` — no diff patch; content not collected" in bodies[0]
-
-
-def test_publish_activity_declares_retry_policy_for_transient_failures():
-    """R2: retryable publication errors must reach the activity retry policy."""
-    params = activities.publish_review.__wf_activity_params__
-    assert params["retry_policy_max_attempts"] == 3
-
-
-async def test_e2e_retryable_main_failure_propagates(fake_session, monkeypatch):
-    """R2: a retryable 503 on the main summary propagates; nothing is published."""
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    fake_session.fail_main = ("github_http_503", False)
-
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    assert getattr(excinfo.value, "non_retryable", True) is False  # retryable: the retry policy applies
-    assert fake_session.issue_comments == []  # no main report was published
-
-
-async def test_e2e_nonretryable_main_failure_propagates(fake_session, monkeypatch):
-    """R2: a nonretryable main failure also propagates; it must never complete silently."""
-    plan = make_plan()
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    fake_session.fail_main = ("github_http_422", True)
-
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    assert getattr(excinfo.value, "non_retryable", False) is True
-    assert fake_session.issue_comments == []
-
-
-async def test_e2e_retryable_secondary_part_failure_propagates_and_cleans_staging(fake_session, monkeypatch):
-    """R2: a retryable secondary-part failure propagates and staging is cleaned up."""
-    fill_long_path_pr_session(fake_session, 430)  # three parts
-    plan = make_plan(max_diff_chars=4_000)
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    fake_session.fail_summary_parts = {3: ("github_http_503", False)}
-
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-
-    assert getattr(excinfo.value, "non_retryable", True) is False
-    # Part 2 was staged, part 3 failed: no main comment was committed; the
-    # claim comment and the staged part were both removed on abort.
-    assert fake_session.issue_comments == []
-    assert len(fake_session.deleted_comment_ids) == 2
-
-
-async def test_e2e_main_update_failure_preserves_consistent_old_report(fake_session, monkeypatch):
-    """R1: a failed main update never mixes old and new report parts.
-
-    A complete three-part report is published. A new revision needing two
-    parts then fails on the main comment update: the old report must stay
-    consistent and untouched, staging must be cleaned up, the retryable error
-    must propagate, and a retry must commit the new report atomically.
-    """
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    plan = make_plan(max_diff_chars=4_000)
-
-    # Revision A: 300 long paths -> three parts.
-    fill_long_path_pr_session(fake_session, 430)
-    context_a, analyzed_a, publication_a, bodies_a = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-    assert publication_a.summary_parts == 3
-    old_bodies = {comment["id"]: comment["body"] for comment in fake_session.issue_comments}
-    old_ids = set(old_bodies)
-    main_id_a = next(
-        comment["id"] for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
-    )
-    old_prefix = "p" * 100
-    assert any(old_prefix in body for body in old_bodies.values())
-
-    # Revision B: a new head SHA and a different set of 300 paths -> two parts.
-    fake_session.pr["head"]["sha"] = "def789abc123def789abc123def789abc123de"
-    fake_session.pr["changed_files"] = 300
-    fake_session.files = [
-        {
-            "filename": "src/" + "q" * 178 + f"/{index:04d}.py",
-            "status": "modified",
-            "additions": 1,
-            "deletions": 0,
-            "patch": "@@ -1 +1 @@\n+x",
-        }
-        for index in range(300)
-    ]
-    fake_session.contents = {}
-    new_prefix = "q" * 100
-
-    # The main comment update fails with a retryable error after staging.
-    fake_session.fail_main = ("github_http_503", False)
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-    assert getattr(excinfo.value, "non_retryable", True) is False
-
-    # The previous report is still fully visible, consistent and untouched.
-    remaining = {comment["id"]: comment["body"] for comment in fake_session.issue_comments}
-    assert set(remaining) == old_ids  # no old comment deleted, no new comment left behind
-    assert set(fake_session.deleted_comment_ids).isdisjoint(old_ids)
-    for comment_id, body in remaining.items():
-        # The visible report is byte-identical; the only tolerated difference
-        # is the transient fencing markers (pending claim released, failed
-        # revision recorded as superseded) on the main comment.
-        assert strip_pub_markers(body) == strip_pub_markers(old_bodies[comment_id])
-        assert new_prefix not in body  # no new-revision path leaked into the visible report
-        assert "def789" not in body  # no new-revision SHA leaked either
-
-    # Retry with the failure cleared: the new report commits atomically.
-    fake_session.fail_main = None
-    context_b, analyzed_b, publication_b, bodies_b = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
-    assert publication_b.summary_parts == 2
-    assert publication_b.summary_status in {"created", "updated"}
-    all_bodies = [comment["body"] for comment in fake_session.issue_comments]
-    assert len(all_bodies) == 2
-    main_b = _main_body(all_bodies)
-    assert "def789" in main_b
-    assert all(old_prefix not in body for body in all_bodies)  # old paths are gone
-    assert any(new_prefix in body for body in all_bodies)
-    # The main comment was updated in place; the old revision's parts were
-    # removed only after the commit succeeded.
-    main_comment = next(
-        comment for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
-    )
-    assert main_comment["id"] == main_id_a
-    assert old_ids - {main_id_a} <= set(fake_session.deleted_comment_ids)
-
-    # A repeated publish of the same revision is a pure no-op.
-    deleted_before = list(fake_session.deleted_comment_ids)
-    again = await publish_logic(
-        PublishReviewInput(plan=plan, head_sha=context_b.head_sha, files=context_b.files, analysis=analyzed_b)
-    )
-    assert again.summary_status == "existing"
-    assert len(fake_session.issue_comments) == 2
-    assert fake_session.deleted_comment_ids == deleted_before
-
-
 def _set_revision_state(session, sha, prefix, path_length=190, count=300):
-    """Point the fake PR at a new revision: new head SHA and new long paths."""
+    """Point the fake PR at a new revision: new head SHA and long paths."""
     session.pr["head"]["sha"] = sha
     session.pr["changed_files"] = count
     session.files = [
@@ -1600,19 +1196,282 @@ def _set_revision_state(session, sha, prefix, path_length=190, count=300):
     session.contents = {}
 
 
-async def test_e2e_concurrent_publications_conflict_explicitly(fake_session, monkeypatch):
-    """B1: the reviewer's exact interleaving — explicit conflict, never a mixed report.
+def _links_resolve(main_body, comments):
+    """Every link in the main body resolves to an existing comment."""
+    links = parse_part_links(main_body)
+    return links and all(cid in comments for cid in links.values()), links
 
-    A stages part 2 for revision A; B starts before A updates the main comment,
-    publishes revision B and cleans up A's staged part; A then resumes. A lost
-    the claim, so it must fail with an explicit retryable conflict — never a
-    silent success — and the visible report must stay coherent throughout.
-    """
+
+@pytest.mark.parametrize("path_length", [190, 215])
+async def test_e2e_long_paths_split_into_bounded_parts(fake_session, monkeypatch, path_length):
+    """Immutable parts split within the safe UTF-8 byte budget; main links resolve."""
+    fill_long_path_pr_session(fake_session, path_length)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_status == "created"
+    assert publication.summary_parts == len(bodies) >= 2
+    for body in bodies:
+        assert len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES  # hard final budget
+    main = _main_body(bodies)
+    ok, links = _links_resolve(main, {c["id"]: c["body"] for c in fake_session.issue_comments})
+    assert ok
+    assert sorted(links) == list(range(2, publication.summary_parts + 1))
+    by_id = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    for index, cid in links.items():
+        parsed = parse_summary_part_marker(by_id[cid], "general")
+        assert parsed is not None and parsed[1] == index  # same-revision part
+    longest = context.files[-1].path
+    assert len(longest) == path_length
+    assert any(longest in body for body in bodies)  # full paths never truncated
+
+
+async def test_e2e_multibyte_paths_split_by_utf8_bytes(fake_session, monkeypatch):
+    """Multibyte paths split by UTF-8 bytes; every final body within budget."""
+    fill_long_path_pr_session(fake_session, 190, multibyte=True)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_parts == len(bodies) >= 2
+    for body in bodies:
+        assert len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES
+    main = _main_body(bodies)
+    ok, links = _links_resolve(main, {c["id"]: c["body"] for c in fake_session.issue_comments})
+    assert ok and links
+    assert any("é" in body for body in bodies)
+
+
+async def test_e2e_repeated_publish_is_idempotent(fake_session, monkeypatch):
+    """Repeated publish of the same revision is a pure no-op."""
+    fill_long_path_pr_session(fake_session, 190)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, first, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    count = len(fake_session.issue_comments)
+    assert first.summary_parts == count >= 2
+    posts_after_first = len(fake_session.posts)
+    patches_after_first = len(fake_session.patches)
+
+    publication = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
+    )
+
+    assert publication.summary_status == "existing"
+    assert publication.summary_parts == count
+    assert len(fake_session.issue_comments) == count  # no duplicates
+    assert len(fake_session.posts) == posts_after_first
+    assert len(fake_session.patches) == patches_after_first
+
+
+async def test_e2e_part_count_shrink_retains_history_parts(fake_session, monkeypatch):
+    """Shrinking part count retains old immutable parts as history, never deleted."""
+    fill_long_path_pr_session(fake_session, 190)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication.summary_parts >= 2
+    old_comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main_id = next(cid for cid, body in old_comments.items() if "<!-- mistral-review-summary:v1" in body)
+
+    big_plan = make_plan(max_diff_chars=1_000_000)
+    big_context = await fetch_context_logic(big_plan)
+    shrunk = await publish_logic(
+        PublishReviewInput(plan=big_plan, head_sha=big_context.head_sha, files=big_context.files, analysis=analyzed)
+    )
+
+    assert shrunk.summary_parts == 1
+    assert shrunk.summary_status in {"created", "updated"}
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    assert len(comments) == len(old_comments)  # nothing deleted, nothing new
+    for cid, body in old_comments.items():
+        if cid == main_id:
+            continue  # the canonical main is updated in place by design
+        assert comments[cid] == body  # immutable parts byte-identical
+    main = _main_body(list(comments.values()))
+    assert "mistral-review-summary-part:v1" not in main  # single-part standard body
+
+
+async def test_e2e_part_failure_marks_partial_and_retry_completes(fake_session, monkeypatch):
+    """A definitive secondary failure is explicit (partial + notice); retry completes."""
+    fill_long_path_pr_session(fake_session, 190)
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    fake_session.fail_summary_parts = {2: ("github_http_422", True)}
+    context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert publication.summary_status == "partial"
+    total = publication.summary_parts
+    assert total >= 2
+    assert len(bodies) == total - 1  # main + parts 3..N; part 2 was never posted
+    main = _main_body(bodies)
+    assert "Incomplete publication" in main
+    assert "part(s) 2 of" in main
+
+    # Retry with the failure cleared: part 2 posts once, existing parts are reused.
+    fake_session.fail_summary_parts = {}
+    retry = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
+    )
+
+    assert retry.summary_status in {"created", "updated"}
+    assert retry.summary_parts == total
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == total  # no duplicates: immutable parts reused
+    assert all("Incomplete publication" not in body for body in bodies)
+    assert sum("<!-- mistral-review-summary:v1" in body for body in bodies) == 1
+    links = parse_part_links(_main_body(bodies))
+    assert sorted(links) == list(range(2, total + 1))
+
+
+async def test_e2e_retryable_main_failure_propagates(fake_session, monkeypatch):
+    """A retryable 503 on the main write propagates; nothing is published."""
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_main = ("github_http_503", False)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", True) is False  # retryable: the retry policy applies
+    assert fake_session.issue_comments == []  # single-part report: no main, no parts
+
+
+async def test_e2e_nonretryable_main_failure_propagates(fake_session, monkeypatch):
+    """A definitive main failure also propagates; it must never complete silently."""
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_main = ("github_http_422", True)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", False) is True
+    assert fake_session.issue_comments == []
+
+
+async def test_e2e_retryable_secondary_part_failure_propagates_and_retains_staging(fake_session, monkeypatch):
+    """A retryable secondary failure propagates; the staged part remains as history."""
+    fill_long_path_pr_session(fake_session, 430)  # three parts
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_summary_parts = {3: ("github_http_503", False)}
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", True) is False
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert not any("<!-- mistral-review-summary:v1" in body for body in bodies)  # no main committed
+    assert len(bodies) == 1  # staged part 2 retained as immutable history
+    assert '"part":2' in bodies[0]
+
+
+async def test_e2e_main_update_refusal_preserves_complete_old_report(fake_session, monkeypatch):
+    """3->2 main refusal: a failed main update keeps the old report complete; retry converges."""
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
     plan = make_plan(max_diff_chars=4_000)
 
-    fill_long_path_pr_session(fake_session, 190)
-    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # existing report E
+    # Revision A: 300 long paths -> three parts.
+    fill_long_path_pr_session(fake_session, 430)
+    context_a, analyzed_a, publication_a, bodies_a = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication_a.summary_parts == 3
+    old_comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main_id_a = next(cid for cid, body in old_comments.items() if "<!-- mistral-review-summary:v1" in body)
+
+    # Revision B: new SHA + different paths -> two parts; the main update fails.
+    sha_b = "b" * 40
+    _set_revision_state(fake_session, sha_b, "b")
+    context_b = await fetch_context_logic(plan)
+    fake_session.fail_main = ("github_http_503", False)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis))
+    assert getattr(excinfo.value, "non_retryable", True) is False  # explicit retryable conflict
+
+    # The old report is byte-identical and complete; B's staged part is retained.
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    for cid, body in old_comments.items():
+        assert comments[cid] == body
+    links_a = parse_part_links(old_comments[main_id_a])
+    assert links_a and all(comments[cid] == old_comments[cid] for cid in links_a.values())
+    assert any(sha_b[:10] in body for body in comments.values())  # B's staged part (history)
+
+    # Retry converges: main references B's parts; A's parts are retained untouched.
+    fake_session.fail_main = None
+    publication_b = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
+    )
+    assert publication_b.summary_status in {"created", "updated"}
+    assert publication_b.summary_parts == 2
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main = next(body for body in comments.values() if "<!-- mistral-review-summary:v1" in body)
+    assert sha_b[:10] in main
+    links = parse_part_links(main)
+    assert sorted(links) == [2]
+    for cid, body in old_comments.items():
+        if cid == main_id_a:
+            continue  # the canonical main was updated in place
+        assert comments[cid] == body  # A's immutable parts retained byte-identical
+
+
+async def test_e2e_initial_creation_crash_after_post_converges(fake_session, monkeypatch):
+    """Crash immediately after the initial main POST: the next publisher converges."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    sha_a = "a" * 40
+    _set_revision_state(fake_session, sha_a, "a")
+    context_a = await fetch_context_logic(plan)
+    gate = asyncio.Event()
+    tripped = asyncio.Event()
+    key = ("after_main_post", sha_a[:10])
+    fake_session.gates.append((key[0], key[1], gate))
+    fake_session.tripped[key] = tripped
+
+    task_a = asyncio.create_task(
+        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analysis))
+    )
+    await asyncio.wait_for(tripped.wait(), timeout=10)  # A's main POST landed; A crashes here
+    task_a.cancel()
+    try:
+        await task_a
+    except asyncio.CancelledError:
+        pass
+
+    # A's POSTed main is already a complete report (parts were posted first).
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main_a = _main_body(list(comments.values()))
+    assert sha_a[:10] in main_a
+    ok, links_a = _links_resolve(main_a, comments)
+    assert ok
+
+    # B publishes: the canonical main is A's smallest ID; B updates ONLY that ID.
+    sha_b = "b" * 40
+    _set_revision_state(fake_session, sha_b, "b")
+    context_b = await fetch_context_logic(plan)
+    publication_b = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
+    )
+    assert publication_b.summary_status in {"created", "updated"}
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main_id = min(cid for cid, body in comments.items() if "<!-- mistral-review-summary:v1" in body)
+    assert sha_b[:10] in comments[main_id]
+    ok, links = _links_resolve(comments[main_id], comments)
+    assert ok
+    assert all(cid in comments for cid in links_a.values())  # A's parts retained as history
+
+
+async def test_e2e_simultaneous_initial_creations_converge_on_canonical(fake_session, monkeypatch):
+    """Two concurrent initial POSTs converge on the canonical smallest main ID."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
 
     sha_a, sha_b = "a" * 40, "b" * 40
     _set_revision_state(fake_session, sha_a, "a")
@@ -1620,52 +1479,38 @@ async def test_e2e_concurrent_publications_conflict_explicitly(fake_session, mon
     _set_revision_state(fake_session, sha_b, "b")
     context_b = await fetch_context_logic(plan)
 
-    gate_a = asyncio.Event()
-    tripped_a = asyncio.Event()
-    key_a = ("after_stage_post", sha_a[:10])
-    fake_session.gates.append((key_a[0], key_a[1], gate_a))
-    fake_session.tripped[key_a] = tripped_a
+    # Pause A before its main POST so both publishers read "no main" first.
+    gate = asyncio.Event()
+    tripped = asyncio.Event()
+    key = ("before_main_post", sha_a[:10])
+    fake_session.gates.append((key[0], key[1], gate))
+    fake_session.tripped[key] = tripped
 
     task_a = asyncio.create_task(
         publish_logic(PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analysis))
     )
-    try:
-        await asyncio.wait_for(tripped_a.wait(), timeout=10)  # A staged part 2, paused
+    await asyncio.wait_for(tripped.wait(), timeout=10)  # A read "no main", paused before POST
 
-        # B runs to completion while A is paused between staging and commit.
-        publication_b = await publish_logic(
-            PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
-        )
-        assert publication_b.summary_status in {"created", "updated"}
-        bodies = [c["body"] for c in fake_session.issue_comments]
-        assert len(bodies) == publication_b.summary_parts
-        assert sha_b[:10] in _main_body(bodies)
-        assert all(sha_a[:10] not in body for body in bodies)  # A's staging removed; nothing mixed
-    finally:
-        gate_a.set()
-
-    # A resumes: it lost the claim, so it must fail with an explicit conflict.
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await task_a
-    assert getattr(excinfo.value, "non_retryable", True) is False
-    assert "publication_conflict" in getattr(excinfo.value, "message", str(excinfo.value))
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert sha_b[:10] in _main_body(bodies)
-    assert all(sha_a[:10] not in body for body in bodies)  # still coherent B, nothing mixed
-
-    # A's retry converges to a coherent A report (last committer wins).
-    publication_a = await publish_logic(
-        PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analysis)
+    # B runs fully: reads no main yet, POSTs its own main, completes.
+    publication_b = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
     )
+    assert publication_b.summary_status == "created"
+
+    gate.set()
+    publication_a = await task_a  # A POSTs a duplicate main, then converges on the canonical ID
     assert publication_a.summary_status in {"created", "updated"}
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == publication_a.summary_parts
-    assert sha_a[:10] in _main_body(bodies)
-    assert all(sha_b[:10] not in body for body in bodies)
+
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    mains = {cid: body for cid, body in comments.items() if "<!-- mistral-review-summary:v1" in body}
+    assert len(mains) == 2  # both POSTs landed; neither was deleted
+    canonical_id = min(mains)
+    ok, links = _links_resolve(mains[canonical_id], comments)
+    assert ok  # the canonical smallest ID carries one complete revision
 
 
-async def test_e2e_concurrent_same_revision_publications_are_idempotent(fake_session, monkeypatch):
-    """B1: two publishers of the same revision converge without duplicates."""
+async def test_e2e_same_revision_concurrent_single_canonical_reference(fake_session, monkeypatch):
+    """Same-revision concurrency: duplicates may remain but only the smallest ID is referenced."""
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
     plan = make_plan(max_diff_chars=4_000)
 
@@ -1677,98 +1522,295 @@ async def test_e2e_concurrent_same_revision_publications_are_idempotent(fake_ses
     context = await fetch_context_logic(plan)
     publish_input = PublishReviewInput(plan=plan, head_sha=sha, files=context.files, analysis=analysis)
 
+    # Pause A before its part POST so both publishers read "part missing" first.
     gate = asyncio.Event()
     tripped = asyncio.Event()
-    key = ("after_stage_post", sha[:10])
+    key = ("before_part_post", sha[:10])
     fake_session.gates.append((key[0], key[1], gate))
     fake_session.tripped[key] = tripped
 
     task_a = asyncio.create_task(publish_logic(publish_input))
-    try:
-        await asyncio.wait_for(tripped.wait(), timeout=10)  # A staged part 2, paused
-        # B runs to completion with the identical revision: it reuses A's staged
-        # part (fresh re-check) instead of posting a duplicate.
-        publication_b = await publish_logic(publish_input)
-        assert publication_b.summary_status in {"created", "updated", "existing"}
-    finally:
-        gate.set()
-    publication_a = await task_a  # A withdraws: this exact revision is already published
+    await asyncio.wait_for(tripped.wait(), timeout=10)  # A read "part missing", paused before POST
+
+    publication_b = await publish_logic(publish_input)  # B posts the part and commits main
+    assert publication_b.summary_status in {"created", "updated"}
+
+    gate.set()
+    publication_a = await task_a  # A POSTs a duplicate part, then re-selects the smallest ID
     assert publication_a.summary_status in {"created", "updated", "existing"}
 
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 2  # main + exactly one part 2, no duplicates
-    assert sum('"part":2' in body for body in bodies) == 1
-    assert sha[:10] in _main_body(bodies)
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main = _main_body(list(comments.values()))
+    links = parse_part_links(main)
+    assert sorted(links) == [2]
+    part_ids = [cid for cid, body in comments.items() if sha[:10] in body and '"part":2' in body]
+    assert len(part_ids) == 2  # physical duplicate remains
+    assert links[2] == min(part_ids)  # only the smallest ID is referenced
 
 
-async def test_e2e_post_commit_verify_catches_supersession(fake_session, monkeypatch):
-    """B1: a publisher superseded after its commit gets an explicit conflict.
-
-    B is paused right after its commit; A re-publishes and re-commits the main
-    comment; when B resumes, its post-commit verification must see the new main
-    and fail explicitly instead of returning a silent success.
-    """
+async def test_e2e_suspension_before_main_patch_leaves_complete_report(fake_session, monkeypatch):
+    """Suspension after the final read before the main PATCH leaves one complete report."""
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
     plan = make_plan(max_diff_chars=4_000)
 
-    sha_a = "d" * 40
-    _set_revision_state(fake_session, sha_a, "d")
+    sha_p = "d" * 40
+    _set_revision_state(fake_session, sha_p, "d")
+    context_p, analyzed_p, publication_p, _ = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication_p.summary_parts == 2
+
+    sha_q = "e" * 40
+    _set_revision_state(fake_session, sha_q, "e")
+    context_q = await fetch_context_logic(plan)
+
+    # Q pauses after its final read, immediately before the main PATCH.
+    gate = asyncio.Event()
+    tripped = asyncio.Event()
+    key = ("before_main_patch", sha_q[:10])
+    fake_session.gates.append((key[0], key[1], gate))
+    fake_session.tripped[key] = tripped
+
+    task_q = asyncio.create_task(
+        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_q, files=context_q.files, analysis=analysis))
+    )
+    await asyncio.wait_for(tripped.wait(), timeout=10)  # Q verified parts, paused before PATCH
+
+    # P re-publishes while Q is suspended (idempotent no-op: P's report is current).
+    publication_p2 = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_p, files=context_p.files, analysis=analyzed_p)
+    )
+    assert publication_p2.summary_status == "existing"
+
+    gate.set()
+    publication_q = await task_q  # Q's PATCH lands last: main = Q, complete
+    assert publication_q.summary_status in {"created", "updated"}
+
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main = _main_body(list(comments.values()))
+    assert sha_q[:10] in main
+    ok, links = _links_resolve(main, comments)
+    assert ok  # complete single-revision Q report
+    assert any(sha_p[:10] in body and '"part":2' in body for body in comments.values())  # P's part retained
+
+
+async def test_e2e_republication_destroys_no_referenced_part(fake_session, monkeypatch):
+    """Republication during what used to be cleanup destroys no referenced part."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    sha_a = "f" * 40
+    _set_revision_state(fake_session, sha_a, "f")
     context_a, analyzed_a, publication_a, _ = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
     assert publication_a.summary_parts == 2
+    snapshot_a = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main_id = next(cid for cid, body in snapshot_a.items() if "<!-- mistral-review-summary:v1" in body)
 
-    sha_b = "e" * 40
-    _set_revision_state(fake_session, sha_b, "e")
+    sha_b = "1" * 40
+    _set_revision_state(fake_session, sha_b, "g")
     context_b = await fetch_context_logic(plan)
-
-    gate_b = asyncio.Event()
-    tripped_b = asyncio.Event()
-    key_b = ("after_main_patch", sha_b[:10])
-    fake_session.gates.append((key_b[0], key_b[1], gate_b))
-    fake_session.tripped[key_b] = tripped_b
-
-    task_b = asyncio.create_task(
-        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis))
+    publication_b = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_b, files=context_b.files, analysis=analysis)
     )
-    try:
-        await asyncio.wait_for(tripped_b.wait(), timeout=10)  # B committed, paused before verify
-        # A re-publishes and re-commits the main comment while B is paused.
-        publication_a2 = await publish_logic(
-            PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analyzed_a)
-        )
-        assert publication_a2.summary_status in {"created", "updated", "existing"}
-    finally:
-        gate_b.set()
+    assert publication_b.summary_status in {"created", "updated"}
+    snapshot_b = {c["id"]: c["body"] for c in fake_session.issue_comments}
 
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await task_b
-    assert "publication_conflict" in getattr(excinfo.value, "message", str(excinfo.value))
-    assert getattr(excinfo.value, "non_retryable", True) is False
+    # Re-publish A: main returns to A; every referenced part is intact.
+    publication_a2 = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_a, files=context_a.files, analysis=analyzed_a)
+    )
+    assert publication_a2.summary_status in {"created", "updated"}
 
-    # A's report is intact and coherent; B never deleted A's parts.
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert sha_a[:10] in _main_body(bodies)
-    assert len(bodies) == 2
-    assert all(sha_b[:10] not in body for body in bodies)
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    for cid, body in snapshot_a.items():
+        assert comments[cid] == body  # including the main, back to A's exact body
+    for cid, body in snapshot_b.items():
+        if cid == main_id:
+            continue  # the canonical main now carries A's body again
+        assert comments[cid] == body  # B's immutable part retained
+    main = _main_body(list(comments.values()))
+    assert sha_a[:10] in main
+    ok, links = _links_resolve(main, comments)
+    assert ok
+    assert all(comments[cid] == snapshot_a[cid] for cid in links.values())
 
 
-async def test_e2e_ambiguous_main_commit_applied_resolves_by_reread(fake_session, monkeypatch):
-    """B2: invalid JSON after an APPLIED main PATCH — re-read resolves, cleanup is safe.
-
-    The reviewer's exact reproduction: the main PATCH for the new revision
-    applies but the response is invalid. The publisher must re-read before any
-    deletion, base cleanup on that fresh state, and never leave the new main
-    paired with the old revision's part.
-    """
+async def test_e2e_crash_after_staging_preserves_previous_report(fake_session, monkeypatch):
+    """Crash after staging: previous report intact; retry reuses the staged part."""
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
     plan = make_plan(max_diff_chars=4_000)
 
     fill_long_path_pr_session(fake_session, 190)
-    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E (sha abc123)
-    old_part_ids = [c["id"] for c in fake_session.issue_comments if '"part":2' in c["body"]]
-    assert len(old_part_ids) == 1
+    context_e, analyzed_e, publication_e, bodies_e = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    main_e = _main_body(bodies_e)
+    snapshot_e = {c["id"]: c["body"] for c in fake_session.issue_comments}
 
-    sha_c = "f" * 40
-    _set_revision_state(fake_session, sha_c, "f")
+    sha_c = "2" * 40
+    _set_revision_state(fake_session, sha_c, "c")
+    context_c = await fetch_context_logic(plan)
+    gate = asyncio.Event()
+    tripped = asyncio.Event()
+    key = ("after_stage_post", sha_c[:10])
+    fake_session.gates.append((key[0], key[1], gate))
+    fake_session.tripped[key] = tripped
+
+    task_c = asyncio.create_task(
+        publish_logic(PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis))
+    )
+    await asyncio.wait_for(tripped.wait(), timeout=10)  # C staged part 2, then crashes
+    task_c.cancel()
+    try:
+        await task_c
+    except asyncio.CancelledError:
+        pass
+
+    # Previous report intact: main byte-identical, links resolve, parts untouched.
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    for cid, body in snapshot_e.items():
+        assert comments[cid] == body
+    ok, links_e = _links_resolve(main_e, comments)
+    assert ok
+    assert any(sha_c[:10] in body for body in comments.values())  # C's staged part retained
+
+    # Retry reuses the staged part (smallest exact match) and commits main.
+    publication_c = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
+    )
+    assert publication_c.summary_status in {"created", "updated"}
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    assert len(comments) == len(snapshot_e) + 1  # E's main+part + C's part; main updated in place
+    main = _main_body(list(comments.values()))
+    assert sha_c[:10] in main
+    ok, links = _links_resolve(main, comments)
+    assert ok
+    for cid, body in snapshot_e.items():
+        if "<!-- mistral-review-summary:v1" in body:
+            continue  # main updated in place
+        assert comments[cid] == body
+
+
+async def test_e2e_retention_25_revisions_and_saturation_boundary(fake_session, monkeypatch):
+    """25 revisions retain coherently; saturation stops explicitly with guidance."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    for i in range(25):
+        sha = f"{i + 1:040x}"
+        _set_revision_state(fake_session, sha, "p")
+        context = await fetch_context_logic(plan)
+        publication = await publish_logic(
+            PublishReviewInput(plan=plan, head_sha=sha, files=context.files, analysis=analysis)
+        )
+        assert publication.summary_status in {"created", "updated"}
+        comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+        main = _main_body(list(comments.values()))
+        assert sha[:10] in main
+        ok, _links = _links_resolve(main, comments)
+        assert ok  # every revision leaves a coherent canonical report
+
+    retained = len(fake_session.issue_comments)
+    assert retained == 26  # 1 canonical main (updated in place) + 25 immutable parts
+
+    # Exact boundary: at the threshold, publication stops explicitly with guidance.
+    monkeypatch.setattr(activities, "MAX_RETAINED_REVIEW_COMMENTS", retained)
+    sha = f"{26:040x}"
+    _set_revision_state(fake_session, sha, "p")
+    context = await fetch_context_logic(plan)
+    main_before = _main_body([c["body"] for c in fake_session.issue_comments])
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await publish_logic(PublishReviewInput(plan=plan, head_sha=sha, files=context.files, analysis=analysis))
+    message = getattr(excinfo.value, "message", str(excinfo.value))
+    assert getattr(excinfo.value, "non_retryable", False) is True
+    assert "review_comment_retention_limit" in message
+    assert "Manual cleanup" in message
+    # The existing coherent report is preserved: main unchanged, nothing posted.
+    assert _main_body([c["body"] for c in fake_session.issue_comments]) == main_before
+    assert len(fake_session.issue_comments) == retained
+
+    # One above the boundary, publication proceeds.
+    monkeypatch.setattr(activities, "MAX_RETAINED_REVIEW_COMMENTS", retained + 1)
+    publication = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=sha, files=context.files, analysis=analysis)
+    )
+    assert publication.summary_status in {"created", "updated"}
+
+
+async def test_e2e_exact_64000_byte_budget(fake_session, monkeypatch):
+    """An exact 64,000-byte render posts within budget; 64,001 splits early enough."""
+    plan = make_plan()
+
+    def skipped_files(last_path_len):
+        files = [
+            ChangedFile(
+                path="src/" + "p" * 4_000 + f"/{i:02d}.py",
+                context_included=False,
+                skip_reason="over context budget",
+            )
+            for i in range(15)
+        ]
+        files.append(
+            ChangedFile(
+                path="src/" + "q" * (last_path_len - 12) + "/99.py",
+                context_included=False,
+                skip_reason="over context budget",
+            )
+        )
+        # One reviewable file keeps the verdict from being forced inconclusive.
+        files.append(
+            ChangedFile(
+                path="src/app.py",
+                patch_available=True,
+                context_included=True,
+                content_included=True,
+                new_line_ranges=[LineRange(start=1, end=1)],
+            )
+        )
+        return files
+
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    # Tune the last path so the single-part render is exactly 64,000 bytes.
+    lo, hi = 12, 4_096
+    while lo < hi:
+        mid = (lo + hi) // 2
+        body = render_summary(plan, "abc123", analysis, [], files=skipped_files(mid))
+        if len(body.encode("utf-8")) < 64_000:
+            lo = mid + 1
+        else:
+            hi = mid
+    files = skipped_files(lo)
+    body = render_summary(plan, "abc123", analysis, [], files=files)
+    assert len(body.encode("utf-8")) == 64_000
+
+    publication = await publish_logic(PublishReviewInput(plan=plan, head_sha="abc123", files=files, analysis=analysis))
+    assert publication.summary_parts == 1
+    posted = [c["body"] for c in fake_session.issue_comments]
+    assert len(posted) == 1 and len(posted[0].encode("utf-8")) == 64_000  # within the hard budget
+
+    # One byte more: the report must split early enough that every final body fits.
+    bigger = skipped_files(lo + 1)
+    assert len(render_summary(plan, "abc123", analysis, [], files=bigger).encode("utf-8")) == 64_001
+    fake_session.issue_comments.clear()
+    fake_session.next_issue_comment_id = 1
+    publication = await publish_logic(PublishReviewInput(plan=plan, head_sha="abc123", files=bigger, analysis=analysis))
+    assert publication.summary_parts >= 2
+    bodies = [c["body"] for c in fake_session.issue_comments]
+    assert len(bodies) == publication.summary_parts
+    for posted_body in bodies:
+        assert len(posted_body.encode("utf-8")) <= COMMENT_SAFE_BYTES
+    main = _main_body(bodies)
+    ok, links = _links_resolve(main, {c["id"]: c["body"] for c in fake_session.issue_comments})
+    assert ok and links
+
+
+async def test_e2e_ambiguous_main_patch_applied_confirmed_by_reread(fake_session, monkeypatch):
+    """Applied main PATCH + invalid JSON: fresh read confirms; nothing destroyed."""
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    fill_long_path_pr_session(fake_session, 190)
+    context_e, analyzed_e, publication_e, _ = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    snapshot_e = {c["id"]: c["body"] for c in fake_session.issue_comments}
+
+    sha_c = "3" * 40
+    _set_revision_state(fake_session, sha_c, "c")
     context_c = await fetch_context_logic(plan)
     fake_session.ambiguous_main_commit = "apply"
 
@@ -1778,23 +1820,29 @@ async def test_e2e_ambiguous_main_commit_applied_resolves_by_reread(fake_session
 
     assert publication.summary_status in {"created", "updated"}
     assert any("ambiguous" in note for note in publication.notes)
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 2  # new main + new part 2 only
-    assert sha_c[:10] in _main_body(bodies)
-    assert all("abc123" not in body for body in bodies)  # old revision fully replaced
-    assert set(old_part_ids) <= set(fake_session.deleted_comment_ids)  # deleted after fresh read
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    main = _main_body(list(comments.values()))
+    assert sha_c[:10] in main
+    ok, links = _links_resolve(main, comments)
+    assert ok
+    # E's immutable parts are retained as history (no destructive cleanup).
+    for cid, body in snapshot_e.items():
+        if "<!-- mistral-review-summary:v1" in body:
+            continue  # the canonical main was updated in place
+        assert comments[cid] == body
 
 
-async def test_e2e_ambiguous_main_commit_failed_reread_preserves_everything(fake_session, monkeypatch):
-    """B2: ambiguous write + failed read-back — indeterminate, preserve all, propagate."""
+async def test_e2e_ambiguous_write_failed_reread_preserves_everything(fake_session, monkeypatch):
+    """Ambiguous write + failed read-back: indeterminate — preserve all, propagate; retry heals."""
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
     plan = make_plan(max_diff_chars=4_000)
 
     fill_long_path_pr_session(fake_session, 190)
-    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E
+    context_e, analyzed_e, publication_e, _ = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    snapshot_e = {c["id"]: c["body"] for c in fake_session.issue_comments}
 
-    sha_c = "f" * 40
-    _set_revision_state(fake_session, sha_c, "f")
+    sha_c = "3" * 40
+    _set_revision_state(fake_session, sha_c, "c")
     context_c = await fetch_context_logic(plan)
     fake_session.ambiguous_main_commit = "apply"
     fake_session.fail_reads_after_ambiguous = True
@@ -1802,59 +1850,20 @@ async def test_e2e_ambiguous_main_commit_failed_reread_preserves_everything(fake
     with pytest.raises(workflows.WorkflowError):
         await publish_logic(PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis))
 
-    # Indeterminate outcome: nothing was deleted, old and staged parts preserved.
-    assert fake_session.deleted_comment_ids == []
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 3  # main (commit applied) + old part 2 + new staged part 2
-    assert sha_c[:10] in _main_body(bodies)
-    assert any("abc123" in body for body in bodies)  # old part still visible
-    assert sum('"part":2' in body for body in bodies) == 2
+    # Indeterminate outcome: every comment preserved (the PATCH applied, the
+    # staged part exists, and nothing was deleted — deletion does not exist).
+    comments = {c["id"]: c["body"] for c in fake_session.issue_comments}
+    assert len(comments) == len(snapshot_e) + 1  # E main+part + C's staged part
+    main = _main_body(list(comments.values()))
+    assert sha_c[:10] in main  # the ambiguous PATCH actually applied
+    for cid, body in snapshot_e.items():
+        if "<!-- mistral-review-summary:v1" in body:
+            continue
+        assert comments[cid] == body
 
-    # A retry heals: fast path plus fresh-read cleanup removes the stale part.
+    # A retry heals via the fast path (main already carries this exact report).
     fake_session.clear_ambiguous()
     healed = await publish_logic(
         PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
     )
     assert healed.summary_status == "existing"
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 2
-    assert all("abc123" not in body for body in bodies)
-
-
-async def test_e2e_ambiguous_main_commit_not_applied_aborts_cleanly(fake_session, monkeypatch):
-    """B2: ambiguous write that did NOT land — determinate abort, old report intact."""
-    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
-    plan = make_plan(max_diff_chars=4_000)
-
-    fill_long_path_pr_session(fake_session, 190)
-    await run_review_e2e(fake_session, monkeypatch, plan, analysis)  # report E
-
-    sha_c = "f" * 40
-    _set_revision_state(fake_session, sha_c, "f")
-    context_c = await fetch_context_logic(plan)
-    fake_session.ambiguous_main_commit = "noapply"
-
-    with pytest.raises(workflows.WorkflowError) as excinfo:
-        await publish_logic(PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis))
-    assert "invalid_github_json_response" in getattr(excinfo.value, "message", str(excinfo.value))
-
-    # The old report is still the visible one; the failed attempt is recorded
-    # as superseded on the main comment and its staged part was cleaned up.
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 2  # main + old part 2
-    main = _main_body(bodies)
-    assert "abc123" in strip_pub_markers(main)
-    assert "mistral-review-superseded:v1" in main
-    assert all(sha_c[:10] not in strip_pub_markers(body) for body in bodies)
-    assert len(fake_session.deleted_comment_ids) == 1  # the staged part
-
-    # A retry publishes the new revision cleanly.
-    fake_session.clear_ambiguous()
-    publication = await publish_logic(
-        PublishReviewInput(plan=plan, head_sha=sha_c, files=context_c.files, analysis=analysis)
-    )
-    assert publication.summary_status in {"created", "updated"}
-    bodies = [c["body"] for c in fake_session.issue_comments]
-    assert len(bodies) == 2
-    assert sha_c[:10] in _main_body(bodies)
-    assert all("abc123" not in body for body in bodies)

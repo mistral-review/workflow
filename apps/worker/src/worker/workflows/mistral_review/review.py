@@ -443,11 +443,22 @@ def render_summary(
 MAX_COMMENT_BYTES = 65_536
 COMMENT_SAFE_BYTES = 64_000
 
-# Flat per-part allowances for the part marker, heading, pointer line and
-# blank lines, plus the failure notice reserved in part 1. They exceed the
-# actual overhead, which keeps packing single-pass and deterministic.
-_PART_OVERHEAD_ALLOWANCE = 512
-_NOTICE_ALLOWANCE = 384
+# Hard cap on split parts: the canonical main comment embeds one link per
+# secondary part, so the part count must be bounded for the main body to stay
+# within COMMENT_SAFE_BYTES. 64 parts x ~63 KB of content each gives ~4 MB of
+# report capacity, far beyond any realistic coverage list; exceeding the cap
+# stops publication explicitly before any write.
+MAX_SUMMARY_PARTS = 64
+
+# Byte reserves for metadata that only exists at publication time: the real
+# comment IDs in the canonical main comment's part links, and the conditional
+# incomplete-publication notice. Reserving them BEFORE splitting keeps every
+# final POST/PATCH body within COMMENT_SAFE_BYTES (a previous flat allowance
+# let a 64,000-byte render grow to 64,073 once markers were added).
+PART_LINK_PLACEHOLDER = "{{PART_LINKS}}"
+_LINK_RESERVE_PER_PART = 96
+_LINKS_HEADER_RESERVE = 48
+_NOTICE_RESERVE = 384
 
 _SUMMARY_PART_MARKER = re.compile(
     r'<!-- mistral-review-summary-part:v1 \{"mode":"([^"]+)","revision":"([0-9a-f]+)","part":(\d+),"parts":(\d+)\} -->'
@@ -459,10 +470,9 @@ def summary_part_marker(mode: str, revision: str, part: int, parts: int) -> str:
 
     Carries the review identity (mode, like the classic summary marker), the
     revision identity (a deterministic content hash), the part index and the
-    total part count. Identical content always maps to the same revision, so
-    repeated publishes update in place; any content change maps to a new
-    revision, so a new report is staged under fresh markers without touching
-    the previously published one, and stale parts can be found and removed.
+    total part count. Secondary parts are IMMUTABLE: identical content always
+    maps to the same revision and the exact same body, so a fresh read can
+    reuse the smallest matching comment ID instead of editing anything.
     """
     if mode not in {"general", "security"}:
         raise ValueError("invalid mode for summary part marker")
@@ -482,82 +492,21 @@ def parse_summary_part_marker(body: str, mode: str) -> tuple[str, int] | None:
     return match.group(2), int(match.group(3))
 
 
-_PENDING_MARKER = re.compile(r"\n?<!-- mistral-review-pending:v1 \{[^}]*\} -->")
-_SUPERSEDED_MARKER = re.compile(r"\n?<!-- mistral-review-superseded:v1 \{[^}]*\} -->")
-_PENDING_MARKER_VALUE = re.compile(r'<!-- mistral-review-pending:v1 \{"revision":"([0-9a-f]+)"\} -->')
-_SUPERSEDED_MARKER_VALUE = re.compile(r"<!-- mistral-review-superseded:v1 (\{[^}]*\}) -->")
-
-#: Cap on the superseded revision list so the marker stays within the part-1
-#: overhead allowance reserved during split packing.
-MAX_SUPERSEDED_REVISIONS = 20
+_PART_LINK = re.compile(r"^- \[Part (\d+)/(\d+)\]\(#issuecomment-(\d+)\)$", re.MULTILINE)
 
 
-def pending_marker(revision: str) -> str:
-    """Claim marker placed on the main comment while a publication is in flight.
+def render_part_links(selected: dict[int, int], total: int) -> str:
+    """Link lines for the canonical main comment: exact IDs of selected parts.
 
-    Fencing: a publisher only commits while a fresh read shows this marker
-    pointing at its own revision, so a concurrent publisher that overwrote
-    the claim makes the loser abort with an explicit conflict instead of
-    mixing reports.
+    Readers follow only these links to obtain one complete same-revision
+    report; physical duplicate parts may exist but are never referenced.
     """
-    if re.fullmatch(r"[0-9a-f]{8,64}", revision) is None:
-        raise ValueError("invalid revision for pending marker")
-    return f'<!-- mistral-review-pending:v1 {{"revision":"{revision}"}} -->'
+    return "\n".join(f"- [Part {index}/{total}](#issuecomment-{selected[index]})" for index in sorted(selected))
 
 
-def parse_pending_marker(body: str) -> str | None:
-    """Return the revision claimed by *body*'s pending marker, or None."""
-    match = _PENDING_MARKER_VALUE.search(body)
-    return match.group(1) if match else None
-
-
-def superseded_marker(revisions: list[str]) -> str:
-    """Marker listing revisions the main comment has replaced (cleanup candidates)."""
-    if not revisions:
-        return ""
-    payload = json.dumps({"revisions": revisions}, separators=(",", ":"))
-    return f"<!-- mistral-review-superseded:v1 {payload} -->"
-
-
-def parse_superseded_markers(body: str) -> list[str]:
-    """Return the superseded revision list carried by *body*, or []."""
-    match = _SUPERSEDED_MARKER_VALUE.search(body)
-    if match is None:
-        return []
-    try:
-        data = json.loads(match.group(1))
-    except ValueError:
-        return []
-    revisions = data.get("revisions") if isinstance(data, dict) else None
-    if not isinstance(revisions, list):
-        return []
-    return [item for item in revisions if isinstance(item, str)][:MAX_SUPERSEDED_REVISIONS]
-
-
-def set_pending_marker(body: str, revision: str | None) -> str:
-    """Return *body* with the pending marker set to *revision* (or removed)."""
-    stripped = _PENDING_MARKER.sub("", body)
-    if revision is None:
-        return stripped
-    return f"{stripped}\n{pending_marker(revision)}"
-
-
-def set_superseded_markers(body: str, revisions: list[str]) -> str:
-    """Return *body* with the superseded marker replaced (or removed when empty)."""
-    stripped = _SUPERSEDED_MARKER.sub("", body)
-    marker = superseded_marker(revisions[:MAX_SUPERSEDED_REVISIONS])
-    if not marker:
-        return stripped
-    return f"{stripped}\n{marker}"
-
-
-def strip_pub_markers(body: str) -> str:
-    """Return *body* without the transient pending/superseded markers.
-
-    Used for content comparisons: the visible report is identical whether or
-    not a publication is in flight or history markers are present.
-    """
-    return _SUPERSEDED_MARKER.sub("", _PENDING_MARKER.sub("", body))
+def parse_part_links(body: str) -> dict[int, int]:
+    """Return {part index: comment id} referenced by a main comment body."""
+    return {int(match.group(1)): int(match.group(3)) for match in _PART_LINK.finditer(body)}
 
 
 def render_incomplete_notice(failed_parts: list[int], total: int) -> str:
@@ -648,45 +597,71 @@ def _pack_summary_units(units: list[str], first_budget: int, other_budget: int) 
     return parts
 
 
-def _render_summary_part(
-    plan: ReviewPlan,
-    head_sha: str,
-    revision: str,
-    index: int,
-    total: int,
-    unit_lines: list[str],
-) -> str:
-    target = plan.target
-    label = "Security Review" if target.mode == "security" else "Code Review"
-    lines: list[str] = []
-    if index == 1:
-        # Part 1 carries the classic summary marker so the existing
-        # find-or-update idempotency keeps locating the main comment.
-        lines.append(summary_marker(target.mode))
-    lines.append(summary_part_marker(target.mode, revision, index, total))
-    lines.append("")
+def _part_heading(mode: str, head_sha: str, index: int, total: int) -> str:
+    label = "Security Review" if mode == "security" else "Code Review"
     continued = " (continued)" if index > 1 else ""
     # The commit SHA in every heading keeps each part self-identifying, so a
     # reader can never mistake parts of different revisions for one report.
     short_sha = _inline_code(head_sha[:10], 10)
-    lines.append(f"### Mistral {label} — part {index}/{total}{continued} (commit `{short_sha}`)")
-    lines.append("")
-    lines.extend(unit_lines)
+    return f"### Mistral {label} — part {index}/{total}{continued} (commit `{short_sha}`)"
+
+
+def _part_pointer(index: int, total: int) -> str:
     if index < total:
-        lines.extend(["", f"*(Continued in part {index + 1}/{total}.)*"])
-    else:
-        lines.extend(["", f"*(End of report — {total} parts.)*"])
-    return "\n".join(lines)
+        return f"*(Continued in part {index + 1}/{total}.)*"
+    return f"*(End of report — {total} parts.)*"
 
 
-def _summary_revision(bodies: list[str]) -> str:
-    """Deterministic revision identity: a short hash of the report content.
+def _secondary_shell(mode: str, revision: str, head_sha: str, index: int, total: int) -> tuple[str, str]:
+    """(prefix, suffix) metadata around a secondary part's content units.
+
+    A rendered part is prefix + "\\n" + units + suffix; prefix ends with a
+    blank line and suffix starts with one, so exactly one blank line separates
+    metadata from content.
+    """
+    prefix = "\n".join(
+        [summary_part_marker(mode, revision, index, total), "", _part_heading(mode, head_sha, index, total), ""]
+    )
+    suffix = "\n" + _part_pointer(index, total)
+    return prefix, suffix
+
+
+def _main_shell(mode: str, revision: str, head_sha: str, total: int) -> tuple[str, str]:
+    """(prefix, suffix) around the canonical main comment's content units.
+
+    The prefix embeds the part-link placeholder; publication replaces it with
+    the exact selected comment IDs after the fresh read.
+    """
+    prefix = "\n".join(
+        [
+            summary_marker(mode),
+            summary_part_marker(mode, revision, 1, total),
+            "",
+            _part_heading(mode, head_sha, 1, total),
+            "",
+            "#### Report parts",
+            "",
+            PART_LINK_PLACEHOLDER,
+            "",
+        ]
+    )
+    suffix = "\n" + _part_pointer(1, total)
+    return prefix, suffix
+
+
+def _shell_len(prefix: str, suffix: str) -> int:
+    """Byte length of a part shell with empty content (prefix + newline + suffix)."""
+    return len(prefix.encode("utf-8")) + 1 + len(suffix.encode("utf-8"))
+
+
+def _summary_revision(mode: str, head_sha: str, bodies: list[str]) -> str:
+    """Deterministic revision identity: a short hash of mode + SHA + content.
 
     Same content always yields the same identity (idempotent re-publish);
-    any content change yields a new identity, so a new report is staged
-    under fresh markers instead of overwriting the visible one.
+    any content, SHA or mode change yields a new identity, so each revision's
+    immutable parts are distinct and visibly scoped.
     """
-    digest = hashlib.sha256("\n".join(bodies).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256("\n".join([mode, head_sha, *bodies]).encode("utf-8")).hexdigest()
     return digest[:16]
 
 
@@ -697,28 +672,48 @@ def render_summary_parts(
     notes: list[str],
     *,
     files: list[ChangedFile] | None = None,
-) -> tuple[list[str], str]:
-    """Render the summary as one comment, or as split parts when oversized.
+) -> tuple[str, list[str], str]:
+    """Render the summary for the immutable canonical-report protocol.
 
-    Returns (part bodies, revision identity). The single-part body is
-    byte-identical to render_summary. When its UTF-8 size exceeds
-    COMMENT_SAFE_BYTES, the report is split into deterministically packed part
-    comments, each within the safe byte budget and carrying an idempotency
-    marker with the revision identity, its part index and the total part
-    count. Full paths and every skip reason remain identifiable across the
-    parts.
+    Returns (main template, secondary part bodies, revision identity).
+
+    - Single-part reports return the render_summary body unchanged (byte-
+      identical to the standard within-budget comment) and no secondary parts.
+    - Split reports return a main template containing PART_LINK_PLACEHOLDER
+      (replaced at publication with the exact selected comment IDs) plus the
+      immutable secondary part bodies, each visibly carrying revision, index,
+      total and commit SHA.
+
+    All final metadata (markers, headings, links reserve, notice reserve) is
+    reserved BEFORE splitting, so every final POST/PATCH body stays within
+    COMMENT_SAFE_BYTES; shells are measured exactly at worst-case digit widths.
     """
+    mode = plan.target.mode
     body = render_summary(plan, head_sha, analysis, notes, files=files)
     if len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES:
-        return [body], _summary_revision([body])
+        return body, [], _summary_revision(mode, head_sha, [body])
     units = _split_summary_units(plan, head_sha, analysis, notes, files)
-    first_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE - _NOTICE_ALLOWANCE
-    other_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE
+
+    # Exact shell measurement at worst-case digit widths (index/total <= 64).
+    worst = MAX_SUMMARY_PARTS
+    dummy_revision = "0" * 16
+    secondary_shell = max(
+        _shell_len(*_secondary_shell(mode, dummy_revision, head_sha, worst - 1, worst)),
+        _shell_len(*_secondary_shell(mode, dummy_revision, head_sha, worst, worst)),
+    )
+    main_shell = _shell_len(*_main_shell(mode, dummy_revision, head_sha, worst))
+    links_reserve = _LINKS_HEADER_RESERVE + (MAX_SUMMARY_PARTS - 1) * _LINK_RESERVE_PER_PART
+
+    first_budget = COMMENT_SAFE_BYTES - main_shell - links_reserve - _NOTICE_RESERVE
+    other_budget = COMMENT_SAFE_BYTES - secondary_shell
     packed = _pack_summary_units(units, first_budget, other_budget)
-    revision = _summary_revision(["\n".join(unit_lines) for unit_lines in packed])
+    revision = _summary_revision(mode, head_sha, ["\n".join(unit_lines) for unit_lines in packed])
     total = len(packed)
-    parts = [
-        _render_summary_part(plan, head_sha, revision, index, total, unit_lines)
-        for index, unit_lines in enumerate(packed, start=1)
-    ]
-    return parts, revision
+
+    main_prefix, main_suffix = _main_shell(mode, revision, head_sha, total)
+    main_template = main_prefix + "\n" + "\n".join(packed[0]) + main_suffix
+    secondary = []
+    for index, unit_lines in enumerate(packed[1:], start=2):
+        prefix, suffix = _secondary_shell(mode, revision, head_sha, index, total)
+        secondary.append(prefix + "\n" + "\n".join(unit_lines) + suffix)
+    return main_template, secondary, revision

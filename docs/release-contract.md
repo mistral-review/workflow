@@ -415,64 +415,68 @@ a deterministic first pass:
   skipped files are rejected by location validation, as before.
 - **Comment size enforcement and split publication.** Every comment body is
   kept at or below 64,000 UTF-8 bytes — a safety margin under GitHub's
-  65,536-character IssueComment limit — with a hard guard that fails loudly
-  rather than truncating. When the summary exceeds the safe budget it is
-  split into deterministically packed part comments; each part carries an
-  idempotency marker with the review identity (mode), a revision identity,
-  its part index and the total part count
+  65,536-character IssueComment limit — with a hard guard at that boundary
+  that fails loudly rather than truncating. When the summary exceeds the safe
+  budget it is split into deterministically packed part comments; each part
+  carries an idempotency marker with the review identity (mode), a revision
+  identity, its part index and the total part count
   (`<!-- mistral-review-summary-part:v1 {"mode":...,"revision":...,"part":N,"parts":M} -->`),
-  and part 1 also carries the classic summary marker so the existing
-  find-or-update idempotency is reused. Every part heading states the commit
-  SHA, so parts of different revisions are visually distinguishable.
-- **Atomic publication across revisions.** The revision identity is a
-  deterministic content hash of the rendered report: identical content always
-  maps to the same revision (repeated publishes and activity retries update
-  in place without duplicates), and any content change maps to a new
-  revision. Publication is a stage-then-commit sequence: parts 2..N of the
-  new revision are staged under the new revision markers without touching
-  the previously published report; the classic main marker is updated LAST,
-  only after every required part succeeded (it is the commit point); stale
-  parts from older revisions or larger part counts are removed only after
-  the commit succeeded. If the main comment or a required part fails, the
-  previous report stays fully visible and consistent, uncommitted staging
-  parts are cleaned up best-effort (never parts the main comment already
-  references), and the error propagates — old and new SHAs or path sets are
-  never silently mixed under one visible report.
-- **Concurrent-publication fencing.** Publications for the same
-  repository+PR+mode can race (separate deliveries, separate workers), and
-  the workflow-start side lives in the `mistralai-workflows` trigger package,
-  so this repository cannot impose Temporal-side serialization; fencing is
-  done with remote GitHub state instead. A publisher first CLAIMS the main
-  comment with a `mistral-review-pending` marker naming its revision and
-  re-reads to confirm the claim (last claimant wins). A pre-commit
-  re-verification (fresh read: claim still held, all required parts present)
-  gates the commit, and a post-commit verification (fresh read: main carries
-  this exact report, all parts present) must pass before success is
-  returned. A publisher that lost the claim, was superseded, or had parts
-  removed fails with an explicit retryable `publication_conflict` — never a
-  silent success — and the activity retry policy retries it. Cleanup deletes
-  only parts a fresh read proves superseded (revision listed in the main
-  comment's `mistral-review-superseded` marker) and neither referenced by the
-  current main nor claimed as pending, re-validated immediately before each
-  delete; a re-claim removes the revision from the superseded list.
+  and the canonical main also carries the classic summary marker. Every part
+  heading states the commit SHA, so parts of different revisions are visually
+  distinguishable. Single-part (within-budget) reports keep the standard
+  comment body byte-identical.
+- **Immutable canonical-report publication.** Secondary parts are IMMUTABLE:
+  each part body deterministically carries the revision identity (a hash of
+  mode + commit SHA + report content), its index, the total part count and the
+  commit SHA, and is posted at most once — a fresh read reuses the smallest bot
+  comment ID whose body exactly matches the expected content, and no part that
+  may be referenced is ever edited or deleted. The canonical main comment is
+  the smallest bot comment ID carrying the classic marker for the mode; updates
+  go ONLY to that ID, written LAST with verdict, coverage, revision and the
+  exact IDs/links of the selected parts (`- [Part i/N](#issuecomment-<id>)`),
+  so readers follow only the main links to obtain one complete same-revision
+  report. Noncanonical mains (from concurrent initial creations) are retained
+  untouched as history — never deleted, never updated. Historical parts remain
+  visibly revision-scoped via their markers and SHA headings.
+- **Verification and conflict semantics.** A fresh read before commit verifies
+  the existence and exact content of every selected part. A post-commit fresh
+  read verifies main and its references: if another complete revision now owns
+  main, or any reference is mixed/incomplete, publication fails with an
+  explicit retryable `publication_conflict` — never a silent success. Because
+  parts are immutable and main is written last with verified links, the visible
+  report is always complete for exactly one revision, even when a publisher is
+  suspended between its final read and the main PATCH. Duplicate mains from
+  concurrent initial creations converge on the canonical smallest ID (including
+  a worker crash immediately after POST); duplicate parts may physically remain
+  but only the smallest matching ID is ever referenced.
 - **Ambiguous-write resolution.** A failed write whose outcome is unknown
   (invalid JSON response, transient HTTP status, timeout/disconnect) is
-  resolved by re-reading remote state BEFORE any deletion. If the fresh read
-  proves the write applied, publication continues (with an explicit note);
-  if it proves the write did not land, the error propagates after a
-  best-effort claim release and own-staging cleanup; if the read fails or
-  the state stays indeterminate, old and staged parts are preserved and an
-  explicit error propagates — never a silent success.
-- **Residual distributed-concurrency limitation (stated explicitly).** The
-  GitHub REST API offers no compare-and-delete, so a cleanup delete whose
-  validating read races a complete competing re-publication within a single
-  API round trip can still remove a newly referenced part after the victim
-  verified success. The window is one round trip against a multi-round-trip
-  re-publication; the next publication detects the damage (fast-path
-  mismatch re-stages the missing part) and repairs it, but a publisher that
-  already returned success is not re-notified. Fully closing this window
-  would require an external lock service or compare-and-delete support,
-  neither of which exists in the current architecture.
+  resolved by re-reading remote state BEFORE concluding: applied -> continue
+  with an explicit note; not confirmed -> explicit retryable conflict;
+  read failure or indeterminate state -> preserve everything and propagate an
+  explicit error, never a silent success.
+- **Retention threshold (no destructive cleanup).** There is no automatic
+  deletion of any comment. Before any publication write, the worker counts all
+  retained review comments (bot-authored issue comments: canonical and history
+  mains, immutable parts, status comments) against
+  `MAX_RETAINED_REVIEW_COMMENTS = 2000`. Justification: each delivery retains
+  ~1 status comment and each distinct revision retains up to `MAX_SUMMARY_PARTS`
+  (64) immutable parts plus at most one history main, so 2,000 retained review
+  comments represent hundreds of typical revisions while keeping the review
+  footprint comfortably below (5x headroom under) the existing 10,000-comment
+  pagination ceiling; the 100-page listing cap remains the absolute safety net
+  for total comments. At saturation, publication stops explicitly with a
+  non-retryable error carrying manual-cleanup guidance, and the existing
+  coherent report is preserved. The part count is also capped at
+  `MAX_SUMMARY_PARTS = 64` (the canonical main embeds one link per part);
+  exceeding it stops publication explicitly before any write.
+- **Final byte budgeting.** All final metadata — revision markers, part-link
+  reserve, headings, separators, verdict/coverage and the notice reserve — is
+  reserved BEFORE splitting, with part shells measured exactly at worst-case
+  digit widths. Every final POST/PATCH body is guaranteed <= 64,000 UTF-8 bytes
+  with a hard guard at that boundary (a previous flat allowance let a
+  64,000-byte render grow to 64,073 once metadata was added).
+
 - **Retryable publication failures propagate.** A retryable GitHub error
   (for example HTTP 503) on any summary part, and any failure of the main
   comment (retryable or not), propagates out of the publish activity so the
