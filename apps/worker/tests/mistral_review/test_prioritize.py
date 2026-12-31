@@ -111,39 +111,39 @@ def test_prioritize_files_breaks_ties_by_path_and_ignores_input_order():
 
 def test_fit_within_budget_skips_oversized_files_and_continues():
     files = [make_file("big.py"), make_file("small.py"), make_file("tiny.py")]
-    sizes = {"big.py": 100, "small.py": 30, "tiny.py": 20}
+    costs = {"big.py": (100, None), "small.py": (30, None), "tiny.py": (20, None)}
 
-    included, skipped = fit_within_budget(files, sizes, budget=50)
+    included, skipped = fit_within_budget(files, costs, budget=50)
 
-    assert [file.path for file in included] == ["small.py", "tiny.py"]
+    assert [(file.path, fallback) for file, fallback in included] == [("small.py", False), ("tiny.py", False)]
     assert [file.path for file in skipped] == ["big.py"]
 
 
 def test_fit_within_budget_admits_an_exact_fit():
     files = [make_file("a.py"), make_file("b.py")]
-    sizes = {"a.py": 50, "b.py": 1}
+    costs = {"a.py": (50, None), "b.py": (1, None)}
 
-    included, skipped = fit_within_budget(files, sizes, budget=50)
+    included, skipped = fit_within_budget(files, costs, budget=50)
 
-    assert [file.path for file in included] == ["a.py"]
+    assert [(file.path, fallback) for file, fallback in included] == [("a.py", False)]
     assert [file.path for file in skipped] == ["b.py"]
 
 
 def test_fit_within_budget_with_zero_budget():
     files = [make_file("a.py"), make_file("empty.py")]
-    sizes = {"a.py": 1, "empty.py": 0}
+    costs = {"a.py": (1, None), "empty.py": (0, None)}
 
-    included, skipped = fit_within_budget(files, sizes, budget=0)
+    included, skipped = fit_within_budget(files, costs, budget=0)
 
-    # A zero-size section still fits a zero budget, matching add_section.
-    assert [file.path for file in included] == ["empty.py"]
+    # A zero-cost section still fits a zero budget, matching add_section.
+    assert [(file.path, fallback) for file, fallback in included] == [("empty.py", False)]
     assert [file.path for file in skipped] == ["a.py"]
 
 
 def test_fit_within_budget_with_negative_budget_skips_everything():
     files = [make_file("a.py")]
 
-    included, skipped = fit_within_budget(files, {"a.py": 0}, budget=-1)
+    included, skipped = fit_within_budget(files, {"a.py": (0, None)}, budget=-1)
 
     assert included == []
     assert [file.path for file in skipped] == ["a.py"]
@@ -151,9 +151,40 @@ def test_fit_within_budget_with_negative_budget_skips_everything():
 
 def test_fit_within_budget_preserves_the_given_order():
     files = [make_file("c.py"), make_file("a.py"), make_file("b.py")]
-    sizes = {"a.py": 10, "b.py": 10, "c.py": 10}
+    costs = {"a.py": (10, None), "b.py": (10, None), "c.py": (10, None)}
 
-    included, skipped = fit_within_budget(files, sizes, budget=25)
+    included, skipped = fit_within_budget(files, costs, budget=25)
 
-    assert [file.path for file in included] == ["c.py", "a.py"]
+    assert [(file.path, fallback) for file, fallback in included] == [("c.py", False), ("a.py", False)]
     assert [file.path for file in skipped] == ["b.py"]
+
+
+def test_fit_within_budget_falls_back_to_the_cheaper_section():
+    files = [make_file("a.py"), make_file("b.py")]
+    costs = {"a.py": (100, 30), "b.py": (40, None)}
+
+    included, skipped = fit_within_budget(files, costs, budget=70)
+
+    # a.py does not fit in full but its patch-only fallback does; b.py then
+    # fits in full with what remains.
+    assert [(file.path, fallback) for file, fallback in included] == [("a.py", True), ("b.py", False)]
+    assert skipped == []
+
+
+def test_fit_within_budget_skips_when_neither_section_fits():
+    files = [make_file("a.py"), make_file("b.py")]
+    costs = {"a.py": (100, 90), "b.py": (10, None)}
+
+    included, skipped = fit_within_budget(files, costs, budget=50)
+
+    assert [(file.path, fallback) for file, fallback in included] == [("b.py", False)]
+    assert [file.path for file in skipped] == ["a.py"]
+
+
+def test_fit_within_budget_prefers_the_full_section_over_the_fallback():
+    files = [make_file("a.py")]
+
+    included, skipped = fit_within_budget(files, {"a.py": (40, 10)}, budget=50)
+
+    assert [(file.path, fallback) for file, fallback in included] == [("a.py", False)]
+    assert skipped == []

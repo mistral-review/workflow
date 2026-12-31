@@ -13,7 +13,7 @@ from .models import (
     ReviewPlan,
     ReviewStatus,
 )
-from .prioritize import classify_path
+from .prioritize import SKIP_REASON_BUDGET, classify_path
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
@@ -75,9 +75,21 @@ def validate_analysis(
     if len(valid) > max_findings:
         notes.append(f"Finding limit reached: kept the first {max_findings} by priority.")
         valid = valid[:max_findings]
+    verdict = analysis.verdict
+    if verdict != "inconclusive" and not any(
+        file.context_included and (file.patch_available or file.content_included) for file in files
+    ):
+        # Nothing exploitable reached the model: an OK or CHANGES REQUESTED
+        # verdict would be published on an empty review, so force inconclusive.
+        notes.append(
+            "No changed file with reviewable material (diff patch or current content) was included"
+            " in the model context; the verdict was forced to inconclusive."
+        )
+        verdict = "inconclusive"
     return analysis.model_copy(
         update={
             "findings": valid,
+            "verdict": verdict,
             "coverage_limits": notes[:50],
         }
     )
@@ -266,40 +278,59 @@ def render_finding(finding: ReviewFinding, marker: str) -> str:
     return "\n".join(lines)
 
 
+def _priority_class_label(file: ChangedFile, config: ReviewConfig) -> str:
+    """Human label for the file's priority class, empty for standard files."""
+    priority_class = classify_path(file.path, config)
+    if priority_class == "critical":
+        return "critical path"
+    if priority_class == "generated":
+        return "generated/vendored path"
+    return ""
+
+
 def render_file_coverage(files: list[ChangedFile], config: ReviewConfig) -> list[str]:
     """Render the deterministic per-file coverage report for the summary.
 
     Lists every collected file as reviewed or skipped, with the reason for
-    each skip. Returns an empty list when every file was reviewed, so
-    summaries of within-budget pull requests stay unchanged. At most 50 rows
-    are listed, like the other coverage lists.
+    each skip; no file is hidden behind a row cap, so every exclusion stays
+    visible. Returns an empty list when every file was reviewed, so summaries
+    of fully reviewed pull requests stay unchanged.
     """
     skipped = [file for file in files if not file.context_included]
     if not skipped:
         return []
-    reviewed = len(files) - len(skipped)
-    lines = [
-        f"**File coverage: {reviewed} of {len(files)} files reviewed, {len(skipped)} skipped.** "
-        f"The diff exceeded the {config.max_diff_chars}-char context budget; "
-        "files entered the budget in priority order, highest priority first.",
-        "",
-        "| File | Status | Reason |",
-        "| --- | --- | --- |",
-    ]
-    for file in files[:50]:
-        status = "reviewed" if file.context_included else "skipped"
-        reasons: list[str] = []
-        priority_class = classify_path(file.path, config)
-        if priority_class == "critical":
-            reasons.append("critical path")
-        elif priority_class == "generated":
-            reasons.append("generated/vendored path")
-        if not file.context_included:
-            reasons.append(file.skip_reason or "not included in the model context")
-        path = _inline_code(file.path, 200).replace("|", "\\|")
-        lines.append(f"| `{path}` | {status} | {'; '.join(reasons)} |")
-    if len(files) > 50:
-        lines.extend(["", f"_{len(files) - 50} additional files not listed._"])
+    reviewed = [file for file in files if file.context_included]
+    header = f"**File coverage: {len(reviewed)} of {len(files)} files reviewed, {len(skipped)} skipped.**"
+    if any(file.skip_reason == SKIP_REASON_BUDGET for file in skipped):
+        header += (
+            f" The diff exceeded the {config.max_diff_chars}-char context budget;"
+            " files entered the budget in priority order, highest priority first."
+        )
+    lines = [header]
+    lines.extend(["", f"**Skipped files ({len(skipped)}):**"])
+    for file in skipped:
+        reasons = [
+            label
+            for label in (
+                _priority_class_label(file, config),
+                file.skip_reason or "not included in the model context",
+            )
+            if label
+        ]
+        lines.append(f"- `{_inline_code(file.path, 200)}` — {'; '.join(reasons)}")
+    if reviewed:
+        lines.extend(["", f"**Reviewed files ({len(reviewed)}):**"])
+        for file in reviewed:
+            labels = [
+                label
+                for label in (
+                    _priority_class_label(file, config),
+                    "" if file.content_included else "patch only",
+                )
+                if label
+            ]
+            suffix = f" ({'; '.join(labels)})" if labels else ""
+            lines.append(f"- `{_inline_code(file.path, 200)}`{suffix}")
     return lines
 
 

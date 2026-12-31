@@ -331,7 +331,7 @@ These names are **preserved** from the runtime and must not be renamed:
 | `MAX_CHANGED_FILES` | `300` | Max files collected from the diff |
 | `MAX_CONTEXT_FILES` | `100` | Max files whose content is fetched |
 | `MAX_FILE_CHARS` | `200000` | Max chars per file content |
-| `MAX_DIFF_CHARS` | `1000000` | Max total context chars (the per-review context budget) |
+| `MAX_DIFF_CHARS` | `1000000` | Max total context chars, separators included (the per-review context budget) |
 | `MAX_FINDINGS` | `100` | Max findings published |
 | `PRIORITY_CRITICAL_PATTERNS` | `auth,crypto,payment,security,token,secret,permission,password,login` | CSV of path substrings marking critical files (large-PR prioritization) |
 | `PRIORITY_GENERATED_PATTERNS` | `generated,vendor,node_modules,dist/,.min.js,package-lock.json,yarn.lock,pnpm-lock.yaml,uv.lock,bun.lock` | CSV of path substrings marking generated/vendored files (large-PR prioritization) |
@@ -372,8 +372,10 @@ a deterministic first pass:
 
 - **Budget.** `MAX_DIFF_CHARS` is the per-review context budget, in
   characters, covering the PR metadata headers and every file section
-  (diff patch plus fetched content). It stays configurable within its
-  validated range (`4000`–`1000000`).
+  (diff patch plus fetched content). The `\n\n` separators between context
+  parts are charged too, so the produced `context_text` never exceeds the
+  budget — verified by an exact-accounting test. It stays configurable
+  within its validated range (`4000`–`1000000`).
 - **Prioritization.** File sections enter the budget in priority order
   instead of GitHub API order. The score is deterministic and cheap — no
   model call: `score = (additions + deletions) * PRIORITY_CHANGED_LINES_WEIGHT`,
@@ -384,18 +386,32 @@ a deterministic first pass:
   generated/vendored classification wins when both match. Ties break by path
   ascending, so the order is stable across runs and independent of the API
   order.
-- **Greedy fill.** Files are tried in priority order; a file whose section
-  does not fit the remaining budget is skipped and the next file is tried, so
-  one oversized file cannot block smaller ones. Every skipped file is
-  recorded with the reason `over context budget`.
+- **Greedy fill with patch-only fallback.** Files are tried in priority
+  order; each is tried with its full section (patch plus content) and then
+  with the diff patch alone, so a file whose content does not fit is still
+  reviewed from its patch. A file that fits neither is skipped with the
+  reason `over context budget`, and the next file is tried — one oversized
+  file cannot block smaller ones.
+- **No-material exclusion.** A file with no diff patch and no readable
+  content has nothing to review: its section is not rendered, it is never
+  counted as reviewed, and it is published with the reason
+  `no diff patch or readable content available`.
+- **Inconclusive when nothing was reviewable.** If no changed file with
+  reviewable material (diff patch or current content) reached the model
+  context, validation forces the verdict to `inconclusive` with an explicit
+  note — an OK verdict is never published on an empty review.
 - **Coverage report.** The published summary states the coverage on the
-  verdict line (`Coverage: X/Y files reviewed`) and lists every collected
-  file in a *File coverage* table — reviewed or skipped, with the reason for
-  each skip — capped at 50 rows like the other coverage lists. Findings
-  targeting skipped files are rejected by location validation, as before.
-- **Within budget, nothing changes.** When the whole diff fits, file sections
-  keep their GitHub API order and the context is byte-identical to the
-  single-pass behavior; no coverage table is rendered.
+  verdict line (`Coverage: X/Y files reviewed`) and lists **every** collected
+  file — skipped files first, each with its reason, then reviewed files
+  (with their priority class and a `patch only` mark when the content did
+  not fit). No row cap hides exclusions. Findings targeting skipped files
+  are rejected by location validation, as before.
+- **Within budget, nothing changes for reviewable files.** When the whole
+  diff fits, file sections keep their GitHub API order and the context is
+  byte-identical to the single-pass behavior (golden-tested); no coverage
+  report is rendered when nothing was skipped. The one intentional
+  difference: files without reviewable material are excluded as described
+  above, in any budget mode.
 
 Multi-pass chained reviews (covering the whole diff across several
 executions) are deliberately out of scope for this first pass.

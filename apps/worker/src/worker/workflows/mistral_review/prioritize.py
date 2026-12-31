@@ -16,6 +16,10 @@ from .models import ChangedFile, ReviewConfig
 # remaining context budget.
 SKIP_REASON_BUDGET = "over context budget"
 
+# Reason recorded on every file that has no exploitable material at all: no
+# diff patch and no readable current content, so there is nothing to review.
+SKIP_REASON_NO_MATERIAL = "no diff patch or readable content available"
+
 
 def parse_patterns(csv: str) -> tuple[str, ...]:
     """Split a CSV of literal path substrings into case-folded needles."""
@@ -59,23 +63,31 @@ def prioritize_files(files: list[ChangedFile], config: ReviewConfig) -> list[Cha
 
 def fit_within_budget(
     files: list[ChangedFile],
-    sizes: dict[str, int],
+    costs: dict[str, tuple[int, int | None]],
     budget: int,
-) -> tuple[list[ChangedFile], list[ChangedFile]]:
+) -> tuple[list[tuple[ChangedFile, bool]], list[ChangedFile]]:
     """Greedily fit file sections into the remaining budget, in the given order.
 
-    A file whose section does not fit is skipped and the next file is tried,
-    so one oversized file cannot block smaller ones. Returns (included,
-    skipped), each preserving the given order.
+    Each entry of *costs* maps a path to ``(full_cost, fallback_cost)``: the
+    full section (diff patch plus current content) and an optional cheaper
+    fallback (the diff patch alone, ``None`` when there is no content to
+    drop). A file is tried with its full section first, then with the
+    fallback; a file that fits neither is skipped and the next file is tried,
+    so one oversized file cannot block smaller ones. Returns
+    ``(included, skipped)`` where each included item is ``(file, used_fallback)``,
+    both preserving the given order.
     """
-    included: list[ChangedFile] = []
+    included: list[tuple[ChangedFile, bool]] = []
     skipped: list[ChangedFile] = []
     remaining = budget
     for file in files:
-        size = sizes.get(file.path, 0)
-        if size <= remaining:
-            remaining -= size
-            included.append(file)
+        full_cost, fallback_cost = costs[file.path]
+        if full_cost <= remaining:
+            remaining -= full_cost
+            included.append((file, False))
+        elif fallback_cost is not None and fallback_cost <= remaining:
+            remaining -= fallback_cost
+            included.append((file, True))
         else:
             skipped.append(file)
     return included, skipped

@@ -353,7 +353,7 @@ def test_file_coverage_is_empty_when_every_file_was_reviewed():
 def test_file_coverage_lists_skipped_files_with_reasons():
     config = ReviewConfig(max_diff_chars=4_000)
     files = [
-        changed_file(path="src/auth/login.py"),
+        changed_file(path="src/auth/login.py", content_included=True),
         changed_file(path="src/app.py", context_included=False, skip_reason="over context budget"),
         changed_file(path="src/generated/model.py", context_included=False, skip_reason="over context budget"),
     ]
@@ -361,38 +361,101 @@ def test_file_coverage_lists_skipped_files_with_reasons():
     lines = render_file_coverage(files, config)
 
     assert lines == [
-        "**File coverage: 1 of 3 files reviewed, 2 skipped.** The diff exceeded the 4000-char "
-        "context budget; files entered the budget in priority order, highest priority first.",
+        "**File coverage: 1 of 3 files reviewed, 2 skipped.** The diff exceeded the 4000-char context"
+        " budget; files entered the budget in priority order, highest priority first.",
         "",
-        "| File | Status | Reason |",
-        "| --- | --- | --- |",
-        "| `src/auth/login.py` | reviewed | critical path |",
-        "| `src/app.py` | skipped | over context budget |",
-        "| `src/generated/model.py` | skipped | generated/vendored path; over context budget |",
+        "**Skipped files (2):**",
+        "- `src/app.py` — over context budget",
+        "- `src/generated/model.py` — generated/vendored path; over context budget",
+        "",
+        "**Reviewed files (1):**",
+        "- `src/auth/login.py` (critical path)",
     ]
 
 
-def test_file_coverage_falls_back_to_a_generic_reason_and_escapes_pipes():
+def test_file_coverage_without_budget_skips_omits_the_budget_explanation():
     config = ReviewConfig(max_diff_chars=4_000)
     files = [
-        changed_file(path="src/weird|name.py", context_included=False),
+        changed_file(path="src/app.py", content_included=True),
+        changed_file(
+            path="assets/logo.png",
+            context_included=False,
+            skip_reason="no diff patch or readable content available",
+        ),
     ]
 
     lines = render_file_coverage(files, config)
 
-    assert lines[-1] == "| `src/weird\\|name.py` | skipped | not included in the model context |"
+    assert lines[0] == "**File coverage: 1 of 2 files reviewed, 1 skipped.**"
+    assert "- `assets/logo.png` — no diff patch or readable content available" in lines
 
 
-def test_file_coverage_caps_the_table_at_fifty_rows():
+def test_file_coverage_falls_back_to_a_generic_reason():
     config = ReviewConfig(max_diff_chars=4_000)
-    files = [changed_file(path=f"src/file-{index}.py") for index in range(60)]
-    files[0] = changed_file(path="src/file-0.py", context_included=False, skip_reason="over context budget")
+    files = [changed_file(path="src/weird|name.py", context_included=False)]
 
     lines = render_file_coverage(files, config)
 
-    rows = [line for line in lines if line.startswith("| `")]
-    assert len(rows) == 50
-    assert lines[-1] == "_10 additional files not listed._"
+    assert lines[-1] == "- `src/weird|name.py` — not included in the model context"
+
+
+def test_file_coverage_marks_patch_only_reviewed_files():
+    config = ReviewConfig(max_diff_chars=4_000)
+    files = [
+        changed_file(path="src/app.py", content_included=False),
+        changed_file(path="src/other.py", context_included=False, skip_reason="over context budget"),
+    ]
+
+    lines = render_file_coverage(files, config)
+
+    assert "- `src/app.py` (patch only)" in lines
+
+
+def test_file_coverage_lists_every_file_beyond_fifty_without_hiding_exclusions():
+    config = ReviewConfig(max_diff_chars=10_000)
+    files = [changed_file(path=f"src/file-{index}.py", content_included=True) for index in range(50)]
+    # The excluded file is last in list order; it must remain fully visible.
+    files.append(changed_file(path="src/big.py", context_included=False, skip_reason="over context budget"))
+
+    lines = render_file_coverage(files, config)
+
+    assert lines[0] == (
+        "**File coverage: 50 of 51 files reviewed, 1 skipped.** The diff exceeded the 10000-char context"
+        " budget; files entered the budget in priority order, highest priority first."
+    )
+    assert "- `src/big.py` — over context budget" in lines
+    assert not any("not listed" in line for line in lines)
+    reviewed_bullets = [line for line in lines if line.startswith("- `src/file-")]
+    assert len(reviewed_bullets) == 50
+
+
+def test_validate_analysis_forces_inconclusive_when_nothing_was_reviewable():
+    result = validate_analysis(
+        analysis([finding()]),
+        [changed_file(context_included=False, skip_reason="over context budget")],
+        max_findings=20,
+    )
+
+    assert result.verdict == "inconclusive"
+    assert any("forced to inconclusive" in note for note in result.coverage_limits)
+
+
+def test_validate_analysis_keeps_the_verdict_when_a_file_was_reviewed():
+    result = validate_analysis(analysis([finding()]), [changed_file()], max_findings=20)
+
+    assert result.verdict == "patch_incorrect"
+    assert not any("forced to inconclusive" in note for note in result.coverage_limits)
+
+
+def test_validate_analysis_keeps_inconclusive_without_adding_a_note():
+    result = validate_analysis(
+        ReviewAnalysis(verdict="inconclusive", summary="Context was insufficient."),
+        [changed_file(context_included=False)],
+        max_findings=20,
+    )
+
+    assert result.verdict == "inconclusive"
+    assert not any("forced to inconclusive" in note for note in result.coverage_limits)
 
 
 def test_summary_shows_coverage_on_the_verdict_line_only_when_files_were_skipped():

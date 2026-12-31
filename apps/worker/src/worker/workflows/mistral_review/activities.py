@@ -28,7 +28,12 @@ from .models import (
     ReviewStatusInput,
     ReviewStatusState,
 )
-from .prioritize import SKIP_REASON_BUDGET, fit_within_budget, prioritize_files
+from .prioritize import (
+    SKIP_REASON_BUDGET,
+    SKIP_REASON_NO_MATERIAL,
+    fit_within_budget,
+    prioritize_files,
+)
 from .review import (
     finding_location_error,
     finding_marker,
@@ -47,6 +52,11 @@ GITHUB_RATE_LIMIT = workflows.RateLimit(
     max_execution=10,
     key="mistral-review-github",
 )
+
+# Separator placed between context parts when they are joined into
+# context_text. The budget accounting charges every part its own length plus
+# one separator, so len(context_text) never exceeds max_diff_chars.
+_CONTEXT_SEPARATOR = "\n\n"
 
 
 def _load_env() -> Any:
@@ -324,16 +334,21 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
                 coverage.append(f"Current content of {file.path} was truncated.")
 
         parts: list[str] = []
-        total = 0
+        total = 0  # charged chars: every part costs len(part) + len(_CONTEXT_SEPARATOR)
         truncated = False
 
         def add_section(section: str) -> bool:
+            # The joined context places _CONTEXT_SEPARATOR between parts, so each
+            # part is charged its length plus one separator; the final text is
+            # exactly one separator shorter than the charged total, which keeps
+            # len(context_text) <= max_diff_chars exact.
             nonlocal total, truncated
-            if total + len(section) > config.max_diff_chars:
+            cost = len(section) + len(_CONTEXT_SEPARATOR)
+            if total + cost > config.max_diff_chars + len(_CONTEXT_SEPARATOR):
                 truncated = True
                 return False
             parts.append(section)
-            total += len(section)
+            total += cost
             return True
 
         add_section(
@@ -360,46 +375,76 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
         )
 
         # Build every file section up front so the budget is enforced
-        # deterministically. When the whole diff fits, files keep their GitHub
-        # API order and the context is byte-identical to the single-pass
-        # behavior. When it does not fit, the highest-priority files enter the
-        # budget first and every skipped file gets an explicit reason.
+        # deterministically. Files without exploitable material (no diff patch
+        # and no readable content) are excluded outright with their real
+        # reason. When the whole diff fits, files keep their GitHub API order
+        # and the context is byte-identical to the single-pass behavior.
+        # Otherwise the highest-priority files enter the budget first, each
+        # tried with its full section and then with the diff patch alone.
         sections: dict[str, str] = {}
+        fallbacks: dict[str, str] = {}
+        outcomes: dict[str, ChangedFile] = {}
+        excluded = 0
         for file in files:
             patch = patches.get(file.path, "")
             content = contents.get(file.path, "")
-            section_parts = [
+            has_content = file.path in contents
+            if not patch and not has_content:
+                excluded += 1
+                outcomes[file.path] = file.model_copy(update={"skip_reason": SKIP_REASON_NO_MATERIAL})
+                continue
+            header = [
                 f"## File: {file.path}",
                 f"Status: {file.status}; additions: {file.additions}; deletions: {file.deletions}",
                 "",
                 "### Diff patch",
                 patch or "(patch unavailable; do not invent changed line numbers)",
             ]
-            if file.path in contents:
-                section_parts.extend(["", "### Current file content at head SHA", content])
-            sections[file.path] = "\n".join(section_parts)
+            if has_content:
+                sections[file.path] = "\n".join(header + ["", "### Current file content at head SHA", content])
+                if patch:
+                    fallbacks[file.path] = "\n".join(header)
+            else:
+                sections[file.path] = "\n".join(header)
+        if excluded:
+            coverage.append(f"{excluded} file(s) had no diff patch or readable content and were excluded from review.")
 
-        sizes = {path: len(section) for path, section in sections.items()}
-        remaining = config.max_diff_chars - total
-        ordered = files if sum(sizes.values()) <= remaining else prioritize_files(files, config)
-        included, skipped = fit_within_budget(ordered, sizes, remaining)
+        candidates = [file for file in files if file.path in sections]
+        costs: dict[str, tuple[int, int | None]] = {}
+        for path, section in sections.items():
+            fallback = fallbacks.get(path)
+            costs[path] = (
+                len(section) + len(_CONTEXT_SEPARATOR),
+                len(fallback) + len(_CONTEXT_SEPARATOR) if fallback is not None else None,
+            )
+        remaining = config.max_diff_chars + len(_CONTEXT_SEPARATOR) - total
+        ordered = (
+            candidates
+            if sum(full_cost for full_cost, _ in costs.values()) <= remaining
+            else prioritize_files(candidates, config)
+        )
+        included, skipped = fit_within_budget(ordered, costs, remaining)
 
-        outcomes: dict[str, ChangedFile] = {}
-        for file in included:
-            add_section(sections[file.path])
+        for file, used_fallback in included:
+            add_section(fallbacks[file.path] if used_fallback else sections[file.path])
             outcomes[file.path] = file.model_copy(
                 update={
                     "context_included": True,
-                    "content_included": file.path in contents,
+                    "content_included": file.path in contents and not used_fallback,
                 }
             )
+            if used_fallback:
+                coverage.append(
+                    f"Current content of {file.path} was omitted to fit the context budget; "
+                    "only the diff patch was reviewed."
+                )
         for file in skipped:
             outcomes[file.path] = file.model_copy(update={"skip_reason": SKIP_REASON_BUDGET})
 
         if skipped:
             coverage.append(
-                f"Total context budget reached; {len(skipped)} of {len(files)} file sections were omitted; "
-                "the highest-priority files were reviewed first."
+                f"Total context budget reached; {len(skipped)} file section(s) did not fit the remaining "
+                "budget; the highest-priority files were reviewed first."
             )
         elif truncated:
             coverage.append("Total context budget reached; remaining file sections were omitted.")
@@ -415,7 +460,7 @@ async def fetch_review_context(plan: ReviewPlan) -> ReviewContext:
             head_ref=head_ref[:255],
             head_sha=head_sha,
             files=final_files,
-            context_text="\n\n".join(parts),
+            context_text=_CONTEXT_SEPARATOR.join(parts),
             coverage_limits=coverage[:50],
         )
     finally:
