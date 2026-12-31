@@ -418,16 +418,36 @@ a deterministic first pass:
   65,536-character IssueComment limit — with a hard guard that fails loudly
   rather than truncating. When the summary exceeds the safe budget it is
   split into deterministically packed part comments; each part carries an
-  idempotency marker with the review identity, its part index and the total
-  part count (`<!-- mistral-review-summary-part:v1 ... -->`), and part 1
-  also carries the classic summary marker so the existing find-or-update
-  idempotency is reused. Repeated publishes update in place without
-  duplicates; a shrinking part count deletes stale parts; a failed part is
-  recorded in the publication result (`summary_status="partial"`) and part 1
-  carries an explicit incomplete-publication notice until a retry completes
-  the report. The verdict line and part headings make split coverage
-  explicit, and full paths plus every skip reason remain identifiable
-  across the parts.
+  idempotency marker with the review identity (mode), a revision identity,
+  its part index and the total part count
+  (`<!-- mistral-review-summary-part:v1 {"mode":...,"revision":...,"part":N,"parts":M} -->`),
+  and part 1 also carries the classic summary marker so the existing
+  find-or-update idempotency is reused. Every part heading states the commit
+  SHA, so parts of different revisions are visually distinguishable.
+- **Atomic publication across revisions.** The revision identity is a
+  deterministic content hash of the rendered report: identical content always
+  maps to the same revision (repeated publishes and activity retries update
+  in place without duplicates), and any content change maps to a new
+  revision. Publication is a stage-then-commit sequence: parts 2..N of the
+  new revision are staged under the new revision markers without touching
+  the previously published report; the classic main marker is updated LAST,
+  only after every required part succeeded (it is the commit point); stale
+  parts from older revisions or larger part counts are removed only after
+  the commit succeeded. If the main comment or a required part fails, the
+  previous report stays fully visible and consistent, uncommitted staging
+  parts are cleaned up best-effort (never parts the main comment already
+  references), and the error propagates — old and new SHAs or path sets are
+  never silently mixed under one visible report.
+- **Retryable publication failures propagate.** A retryable GitHub error
+  (for example HTTP 503) on any summary part, and any failure of the main
+  comment (retryable or not), propagates out of the publish activity so the
+  declared activity retry policy (`retry_policy_max_attempts=3`) retries it;
+  a workflow whose main report was never published fails instead of
+  completing. Only a nonretryable failure of a secondary part (2..N) is
+  absorbed: the main comment is then committed with an explicit
+  incomplete-publication notice and the result records
+  `summary_status="partial"` until a retry completes the report. Full paths
+  plus every skip reason remain identifiable across the parts.
 - **Within budget, nothing changes for reviewable files.** When the whole
   diff fits, file sections keep their GitHub API order and the context is
   byte-identical to the single-pass behavior (golden-tested); no coverage

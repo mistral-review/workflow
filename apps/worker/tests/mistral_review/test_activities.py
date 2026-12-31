@@ -159,7 +159,8 @@ class FakeSession:
         self.next_reaction_id = 1
         self.next_issue_comment_id = 1
         self.deleted_comment_ids = []
-        self.fail_summary_parts = set()
+        self.fail_summary_parts: dict[int, tuple[str, bool]] = {}
+        self.fail_main: tuple[str, bool] | None = None
         self.closed = False
 
     def _check_comment_size(self, body):
@@ -167,10 +168,18 @@ class FakeSession:
         if len(body.encode("utf-8")) > 65_536:
             raise workflows.WorkflowError("github_http_422", non_retryable=True)
 
-    def _fail_part(self, body):
-        match = re.search(r'mistral-review-summary-part:v1 \{"mode":"[^"]+","part":(\d+)', body)
-        if match and int(match.group(1)) in self.fail_summary_parts:
-            return int(match.group(1))
+    def _fail_for_body(self, body):
+        """Injected publication failure for a comment body: (message, non_retryable) or None."""
+        if "<!-- mistral-review-summary:v1" in body and self.fail_main is not None:
+            return self.fail_main
+        match = re.search(
+            r'mistral-review-summary-part:v1 \{"mode":"[^"]+","revision":"[0-9a-f]+","part":(\d+)',
+            body,
+        )
+        if match:
+            failure = self.fail_summary_parts.get(int(match.group(1)))
+            if failure is not None:
+                return failure
         return None
 
     async def get_json(self, path, *, expected=(200,), params=None):
@@ -204,8 +213,10 @@ class FakeSession:
         if path.endswith("/issues/42/comments"):
             body = payload["body"]
             self._check_comment_size(body)
-            if self._fail_part(body) is not None:
-                raise workflows.WorkflowError("github_http_422", non_retryable=True)
+            failure = self._fail_for_body(body)
+            if failure is not None:
+                message, non_retryable = failure
+                raise workflows.WorkflowError(message, non_retryable=non_retryable)
             comment = {
                 "id": self.next_issue_comment_id,
                 "body": body,
@@ -222,8 +233,10 @@ class FakeSession:
         comment_id = int(path.rsplit("/", 1)[1])
         body = payload["body"]
         self._check_comment_size(body)
-        if self._fail_part(body) is not None:
-            raise workflows.WorkflowError("github_http_422", non_retryable=True)
+        failure = self._fail_for_body(body)
+        if failure is not None:
+            message, non_retryable = failure
+            raise workflows.WorkflowError(message, non_retryable=non_retryable)
         for comment in self.issue_comments:
             if comment["id"] == comment_id:
                 comment["body"] = body
@@ -1211,7 +1224,7 @@ async def test_e2e_part_failure_marks_partial_and_retry_completes(fake_session, 
     plan = make_plan(max_diff_chars=4_000)
     analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    fake_session.fail_summary_parts = {2}
+    fake_session.fail_summary_parts = {2: ("github_http_422", True)}
     context, analyzed, publication, bodies = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
 
     assert publication.summary_status == "partial"
@@ -1225,7 +1238,7 @@ async def test_e2e_part_failure_marks_partial_and_retry_completes(fake_session, 
     assert all("mistral-review-summary-part:v1" in body for body in bodies)
 
     # Retry with the failure cleared: every part posts, the notice disappears.
-    fake_session.fail_summary_parts = set()
+    fake_session.fail_summary_parts = {}
     retry = await publish_logic(
         PublishReviewInput(plan=plan, head_sha=context.head_sha, files=context.files, analysis=analyzed)
     )
@@ -1375,3 +1388,135 @@ async def test_e2e_content_not_collected_reason(fake_session, monkeypatch):
     assert by_path["src/bare.py"].skip_reason == "no diff patch; content not collected"
     assert analyzed.verdict == "patch_correct"  # one reviewable file remains
     assert "- `src/bare.py` — no diff patch; content not collected" in bodies[0]
+
+
+def test_publish_activity_declares_retry_policy_for_transient_failures():
+    """R2: retryable publication errors must reach the activity retry policy."""
+    params = activities.publish_review.__wf_activity_params__
+    assert params["retry_policy_max_attempts"] == 3
+
+
+async def test_e2e_retryable_main_failure_propagates(fake_session, monkeypatch):
+    """R2: a retryable 503 on the main summary propagates; nothing is published."""
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_main = ("github_http_503", False)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", True) is False  # retryable: the retry policy applies
+    assert fake_session.issue_comments == []  # no main report was published
+
+
+async def test_e2e_nonretryable_main_failure_propagates(fake_session, monkeypatch):
+    """R2: a nonretryable main failure also propagates; it must never complete silently."""
+    plan = make_plan()
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_main = ("github_http_422", True)
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", False) is True
+    assert fake_session.issue_comments == []
+
+
+async def test_e2e_retryable_secondary_part_failure_propagates_and_cleans_staging(fake_session, monkeypatch):
+    """R2: a retryable secondary-part failure propagates and staging is cleaned up."""
+    fill_long_path_pr_session(fake_session, 430)  # three parts
+    plan = make_plan(max_diff_chars=4_000)
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    fake_session.fail_summary_parts = {3: ("github_http_503", False)}
+
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+
+    assert getattr(excinfo.value, "non_retryable", True) is False
+    # Part 2 was staged, part 3 failed: no main comment was committed and the
+    # staged part was removed, so no incomplete report is left visible.
+    assert fake_session.issue_comments == []
+    assert len(fake_session.deleted_comment_ids) == 1
+
+
+async def test_e2e_main_update_failure_preserves_consistent_old_report(fake_session, monkeypatch):
+    """R1: a failed main update never mixes old and new report parts.
+
+    A complete three-part report is published. A new revision needing two
+    parts then fails on the main comment update: the old report must stay
+    consistent and untouched, staging must be cleaned up, the retryable error
+    must propagate, and a retry must commit the new report atomically.
+    """
+    analysis = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+    plan = make_plan(max_diff_chars=4_000)
+
+    # Revision A: 300 long paths -> three parts.
+    fill_long_path_pr_session(fake_session, 430)
+    context_a, analyzed_a, publication_a, bodies_a = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication_a.summary_parts == 3
+    old_bodies = {comment["id"]: comment["body"] for comment in fake_session.issue_comments}
+    old_ids = set(old_bodies)
+    main_id_a = next(
+        comment["id"] for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
+    )
+    old_prefix = "p" * 100
+    assert any(old_prefix in body for body in old_bodies.values())
+
+    # Revision B: a new head SHA and a different set of 300 paths -> two parts.
+    fake_session.pr["head"]["sha"] = "def789abc123def789abc123def789abc123de"
+    fake_session.pr["changed_files"] = 300
+    fake_session.files = [
+        {
+            "filename": "src/" + "q" * 178 + f"/{index:04d}.py",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n+x",
+        }
+        for index in range(300)
+    ]
+    fake_session.contents = {}
+    new_prefix = "q" * 100
+
+    # The main comment update fails with a retryable error after staging.
+    fake_session.fail_main = ("github_http_503", False)
+    with pytest.raises(workflows.WorkflowError) as excinfo:
+        await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert getattr(excinfo.value, "non_retryable", True) is False
+
+    # The previous report is still fully visible, consistent and untouched.
+    remaining = {comment["id"]: comment["body"] for comment in fake_session.issue_comments}
+    assert set(remaining) == old_ids  # no old comment deleted, no new comment left behind
+    assert set(fake_session.deleted_comment_ids).isdisjoint(old_ids)
+    for comment_id, body in remaining.items():
+        assert body == old_bodies[comment_id]  # no old comment was replaced
+        assert new_prefix not in body  # no new-revision path leaked into the visible report
+        assert "def789" not in body  # no new-revision SHA leaked either
+
+    # Retry with the failure cleared: the new report commits atomically.
+    fake_session.fail_main = None
+    context_b, analyzed_b, publication_b, bodies_b = await run_review_e2e(fake_session, monkeypatch, plan, analysis)
+    assert publication_b.summary_parts == 2
+    assert publication_b.summary_status in {"created", "updated"}
+    all_bodies = [comment["body"] for comment in fake_session.issue_comments]
+    assert len(all_bodies) == 2
+    main_b = _main_body(all_bodies)
+    assert "def789" in main_b
+    assert all(old_prefix not in body for body in all_bodies)  # old paths are gone
+    assert any(new_prefix in body for body in all_bodies)
+    # The main comment was updated in place; the old revision's parts were
+    # removed only after the commit succeeded.
+    main_comment = next(
+        comment for comment in fake_session.issue_comments if "<!-- mistral-review-summary:v1" in comment["body"]
+    )
+    assert main_comment["id"] == main_id_a
+    assert old_ids - {main_id_a} <= set(fake_session.deleted_comment_ids)
+
+    # A repeated publish of the same revision is a pure no-op.
+    deleted_before = list(fake_session.deleted_comment_ids)
+    again = await publish_logic(
+        PublishReviewInput(plan=plan, head_sha=context_b.head_sha, files=context_b.files, analysis=analyzed_b)
+    )
+    assert again.summary_status == "existing"
+    assert len(fake_session.issue_comments) == 2
+    assert fake_session.deleted_comment_ids == deleted_before

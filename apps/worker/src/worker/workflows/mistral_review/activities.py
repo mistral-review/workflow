@@ -778,15 +778,28 @@ async def _publish_summary_parts(
     session: GitHubSession,
     plan: ReviewPlan,
     parts: list[str],
+    revision: str,
     result: PublicationResult,
 ) -> None:
-    """Publish the summary as one comment or as idempotent split parts.
+    """Publish the summary atomically as one comment or as split parts.
 
-    Part 1 carries the classic summary marker, reusing the existing
-    find-or-update idempotency; every part of a split report also carries a
-    part marker with its index and the total count. Parts 2..N are posted
-    first so part 1 can carry an explicit notice when a part failed, and
-    stale parts from a previously larger report are deleted afterwards.
+    Atomicity contract:
+    - Parts 2..N of the new revision are STAGED under the revision identity
+      (a deterministic content hash) without touching the previously
+      published report. Identical content maps to the same revision, so
+      retries update in place; any content change maps to a new revision, so
+      old and new parts are never overwritten into one another.
+    - The classic main marker is updated LAST, only after every required part
+      succeeded. It is the commit point: until it succeeds, the visible
+      report is the previous, consistent one.
+    - Stale parts (older revisions, larger part counts) are removed only
+      after the commit succeeded.
+    - Retryable failures and any main-comment failure propagate to the
+      activity retry policy; a failed main publication never completes
+      silently. Best-effort staging cleanup runs before propagating, and only
+      when the main comment does not already reference this revision.
+    - A nonretryable secondary-part failure still commits the main comment
+      with an explicit incomplete notice (summary_status="partial").
     """
     target = plan.target
     config = plan.config
@@ -798,26 +811,48 @@ async def _publish_summary_parts(
     existing = await _list_comments(session, comments_path)
     existing = [comment for comment in existing if _is_bot_comment(comment, config)]
     main = next((comment for comment in existing if marker in _string(comment, "body")), None)
-    part_comments: dict[int, dict[str, Any]] = {}
+    part_comments: dict[int, dict[str, Any]] = {}  # current revision only
+    stale_candidates: list[dict[str, Any]] = []  # other revisions
     for comment in existing:
-        index = parse_summary_part_marker(_string(comment, "body"), target.mode)
-        if index is not None and index not in part_comments:
-            part_comments[index] = comment
+        if comment is main:
+            continue
+        parsed = parse_summary_part_marker(_string(comment, "body"), target.mode)
+        if parsed is None:
+            continue
+        part_revision, index = parsed
+        if part_revision == revision:
+            if index not in part_comments:
+                part_comments[index] = comment
+        else:
+            stale_candidates.append(comment)
 
     targets: dict[int, dict[str, Any] | None] = {}
     for index in range(1, total + 1):
         targets[index] = (main or part_comments.get(1)) if index == 1 else part_comments.get(index)
 
-    failures: list[int] = []
+    failures: list[int] = []  # nonretryable secondary-part failures
     outcomes: dict[int, Literal["created", "updated", "existing"]] = {}
 
-    async def post_part(index: int, body: str) -> None:
+    async def post_part(index: int, body: str, *, required: bool) -> None:
+        """Post one part.
+
+        Retryable errors always propagate so the activity retry policy can
+        retry; nonretryable errors propagate too when the part is required
+        (the main comment), and are recorded as an explicit partial failure
+        otherwise.
+        """
         _ensure_comment_size(body)
         current = targets[index]
         try:
             if current is None:
-                await session.post_json(comments_path, {"body": body})
+                created = await session.post_json(comments_path, {"body": body})
                 outcomes[index] = "created"
+                if index > 1 and isinstance(created, dict):
+                    # Register freshly staged parts so a later failure in this
+                    # same call can clean them up, and so the post-commit stale
+                    # sweep does not mistake them for orphans.
+                    part_comments[index] = created
+                    targets[index] = created
                 return
             comment_id = current.get("id")
             if not isinstance(comment_id, int):
@@ -831,6 +866,8 @@ async def _publish_summary_parts(
             )
             outcomes[index] = "updated"
         except workflows.WorkflowError as error:
+            if required or not getattr(error, "non_retryable", False):
+                raise
             message = getattr(error, "message", str(error))
             failures.append(index)
             if len(result.notes) < 50:
@@ -838,20 +875,57 @@ async def _publish_summary_parts(
                     f"Summary part {index}/{total} could not be published ({message}); the report is incomplete."
                 )
 
-    # Parts 2..N first, so part 1 can state explicitly when the report is incomplete.
+    async def cleanup_staging() -> None:
+        """Best-effort removal of uncommitted staging parts.
+
+        Never touches parts the visible main comment already references (a
+        committed report), so a failure can never damage a consistent report.
+        """
+        main_revision: str | None = None
+        if main is not None:
+            parsed_main = parse_summary_part_marker(_string(main, "body"), target.mode)
+            if parsed_main is not None:
+                main_revision = parsed_main[0]
+        if main_revision == revision:
+            return
+        for comment in part_comments.values():
+            comment_id = comment.get("id")
+            if not isinstance(comment_id, int):
+                continue
+            try:
+                await session.delete_comment(target.repository, comment_id)
+            except workflows.WorkflowError as error:
+                message = getattr(error, "message", str(error))
+                if len(result.notes) < 50:
+                    result.notes.append(f"Staging part cleanup failed ({message}).")
+
+    # Stage parts 2..N under the new revision identity; the old report and its
+    # main comment are left untouched until the commit below.
     for index in range(2, total + 1):
-        await post_part(index, parts[index - 1])
+        try:
+            await post_part(index, parts[index - 1], required=False)
+        except workflows.WorkflowError:
+            await cleanup_staging()
+            raise
+
+    # Commit: update the classic main marker LAST, only after every required
+    # part succeeded. Any main failure propagates (retryable ones reach the
+    # activity retry policy) and preserves the previous consistent report.
     first_body = parts[0]
     if failures:
         first_body = first_body + "\n\n" + render_incomplete_notice(failures, total)
-    await post_part(1, first_body)
+    try:
+        await post_part(1, first_body, required=True)
+    except workflows.WorkflowError:
+        await cleanup_staging()
+        raise
 
-    # Remove stale parts left over from a previously larger report, and any
-    # orphaned part comment that was not the target chosen for its index.
+    # Commit succeeded: remove stale parts from older revisions, larger part
+    # counts, or orphaned duplicates — never the main comment itself.
     targeted = {id(comment) for comment in targets.values() if comment is not None}
-    for index, comment in part_comments.items():
-        if index <= total and id(comment) in targeted:
-            continue
+    stale = list(stale_candidates)
+    stale.extend(comment for index, comment in part_comments.items() if index > total or id(comment) not in targeted)
+    for comment in stale:
         comment_id = comment.get("id")
         if not isinstance(comment_id, int):
             continue
@@ -860,7 +934,7 @@ async def _publish_summary_parts(
         except workflows.WorkflowError as error:
             message = getattr(error, "message", str(error))
             if len(result.notes) < 50:
-                result.notes.append(f"Stale summary part {index} could not be deleted ({message}).")
+                result.notes.append(f"Stale summary part could not be deleted ({message}).")
 
     if failures:
         result.summary_status = "partial"
@@ -933,8 +1007,8 @@ async def publish_review(input: PublishReviewInput) -> PublicationResult:
                 result.inline_created += 1
 
         if config.post_summary:
-            parts = render_summary_parts(plan, input.head_sha, analysis, result.notes, files=input.files)
-            await _publish_summary_parts(session, plan, parts, result)
+            parts, revision = render_summary_parts(plan, input.head_sha, analysis, result.notes, files=input.files)
+            await _publish_summary_parts(session, plan, parts, revision, result)
         return result
     finally:
         await session.close()

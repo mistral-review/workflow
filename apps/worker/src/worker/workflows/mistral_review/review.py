@@ -450,31 +450,36 @@ _PART_OVERHEAD_ALLOWANCE = 512
 _NOTICE_ALLOWANCE = 384
 
 _SUMMARY_PART_MARKER = re.compile(
-    r'<!-- mistral-review-summary-part:v1 \{"mode":"([^"]+)","part":(\d+),"parts":(\d+)\} -->'
+    r'<!-- mistral-review-summary-part:v1 \{"mode":"([^"]+)","revision":"([0-9a-f]+)","part":(\d+),"parts":(\d+)\} -->'
 )
 
 
-def summary_part_marker(mode: str, part: int, parts: int) -> str:
+def summary_part_marker(mode: str, revision: str, part: int, parts: int) -> str:
     """Idempotency marker for one part of a split summary comment.
 
     Carries the review identity (mode, like the classic summary marker), the
-    part index and the total part count, so repeated publishes update in
-    place and stale parts can be found and removed.
+    revision identity (a deterministic content hash), the part index and the
+    total part count. Identical content always maps to the same revision, so
+    repeated publishes update in place; any content change maps to a new
+    revision, so a new report is staged under fresh markers without touching
+    the previously published one, and stale parts can be found and removed.
     """
     if mode not in {"general", "security"}:
         raise ValueError("invalid mode for summary part marker")
+    if re.fullmatch(r"[0-9a-f]{8,64}", revision) is None:
+        raise ValueError("invalid revision for summary part marker")
     if parts < 1 or part < 1 or part > parts:
         raise ValueError("invalid part index for summary part marker")
-    marker = {"mode": mode, "part": part, "parts": parts}
+    marker = {"mode": mode, "revision": revision, "part": part, "parts": parts}
     return f"<!-- mistral-review-summary-part:v1 {json.dumps(marker, separators=(',', ':'))} -->"
 
 
-def parse_summary_part_marker(body: str, mode: str) -> int | None:
-    """Return the part index carried by *body* for *mode*, or None."""
+def parse_summary_part_marker(body: str, mode: str) -> tuple[str, int] | None:
+    """Return the (revision, part index) carried by *body* for *mode*, or None."""
     match = _SUMMARY_PART_MARKER.search(body)
     if match is None or match.group(1) != mode:
         return None
-    return int(match.group(2))
+    return match.group(2), int(match.group(3))
 
 
 def render_incomplete_notice(failed_parts: list[int], total: int) -> str:
@@ -567,6 +572,8 @@ def _pack_summary_units(units: list[str], first_budget: int, other_budget: int) 
 
 def _render_summary_part(
     plan: ReviewPlan,
+    head_sha: str,
+    revision: str,
     index: int,
     total: int,
     unit_lines: list[str],
@@ -578,10 +585,13 @@ def _render_summary_part(
         # Part 1 carries the classic summary marker so the existing
         # find-or-update idempotency keeps locating the main comment.
         lines.append(summary_marker(target.mode))
-    lines.append(summary_part_marker(target.mode, index, total))
+    lines.append(summary_part_marker(target.mode, revision, index, total))
     lines.append("")
     continued = " (continued)" if index > 1 else ""
-    lines.append(f"### Mistral {label} — part {index}/{total}{continued}")
+    # The commit SHA in every heading keeps each part self-identifying, so a
+    # reader can never mistake parts of different revisions for one report.
+    short_sha = _inline_code(head_sha[:10], 10)
+    lines.append(f"### Mistral {label} — part {index}/{total}{continued} (commit `{short_sha}`)")
     lines.append("")
     lines.extend(unit_lines)
     if index < total:
@@ -591,6 +601,17 @@ def _render_summary_part(
     return "\n".join(lines)
 
 
+def _summary_revision(bodies: list[str]) -> str:
+    """Deterministic revision identity: a short hash of the report content.
+
+    Same content always yields the same identity (idempotent re-publish);
+    any content change yields a new identity, so a new report is staged
+    under fresh markers instead of overwriting the visible one.
+    """
+    digest = hashlib.sha256("\n".join(bodies).encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
 def render_summary_parts(
     plan: ReviewPlan,
     head_sha: str,
@@ -598,21 +619,28 @@ def render_summary_parts(
     notes: list[str],
     *,
     files: list[ChangedFile] | None = None,
-) -> list[str]:
+) -> tuple[list[str], str]:
     """Render the summary as one comment, or as split parts when oversized.
 
-    The single-part body is byte-identical to render_summary. When its UTF-8
-    size exceeds COMMENT_SAFE_BYTES, the report is split into deterministically
-    packed part comments, each within the safe byte budget and carrying an
-    idempotency marker with its part index and the total part count. Full
-    paths and every skip reason remain identifiable across the parts.
+    Returns (part bodies, revision identity). The single-part body is
+    byte-identical to render_summary. When its UTF-8 size exceeds
+    COMMENT_SAFE_BYTES, the report is split into deterministically packed part
+    comments, each within the safe byte budget and carrying an idempotency
+    marker with the revision identity, its part index and the total part
+    count. Full paths and every skip reason remain identifiable across the
+    parts.
     """
     body = render_summary(plan, head_sha, analysis, notes, files=files)
     if len(body.encode("utf-8")) <= COMMENT_SAFE_BYTES:
-        return [body]
+        return [body], _summary_revision([body])
     units = _split_summary_units(plan, head_sha, analysis, notes, files)
     first_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE - _NOTICE_ALLOWANCE
     other_budget = COMMENT_SAFE_BYTES - _PART_OVERHEAD_ALLOWANCE
     packed = _pack_summary_units(units, first_budget, other_budget)
+    revision = _summary_revision(["\n".join(unit_lines) for unit_lines in packed])
     total = len(packed)
-    return [_render_summary_part(plan, index, total, unit_lines) for index, unit_lines in enumerate(packed, start=1)]
+    parts = [
+        _render_summary_part(plan, head_sha, revision, index, total, unit_lines)
+        for index, unit_lines in enumerate(packed, start=1)
+    ]
+    return parts, revision

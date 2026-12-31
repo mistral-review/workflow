@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import UTC, datetime
 
 import pytest
@@ -482,25 +483,30 @@ def test_summary_shows_coverage_on_the_verdict_line_only_when_files_were_skipped
 
 
 def test_summary_part_marker_format_and_validation():
-    marker = summary_part_marker("general", 2, 3)
-    assert marker == '<!-- mistral-review-summary-part:v1 {"mode":"general","part":2,"parts":3} -->'
-    assert parse_summary_part_marker(marker, "general") == 2
+    marker = summary_part_marker("general", "abc123def456", 2, 3)
+    assert marker == (
+        '<!-- mistral-review-summary-part:v1 {"mode":"general","revision":"abc123def456","part":2,"parts":3} -->'
+    )
+    assert parse_summary_part_marker(marker, "general") == ("abc123def456", 2)
     assert parse_summary_part_marker(marker, "security") is None
     assert parse_summary_part_marker("no marker here", "general") is None
     with pytest.raises(ValueError, match="mode"):
-        summary_part_marker("other", 1, 1)
+        summary_part_marker("other", "abc123def456", 1, 1)
+    with pytest.raises(ValueError, match="revision"):
+        summary_part_marker("general", "not-hex!", 1, 1)
     with pytest.raises(ValueError, match="part"):
-        summary_part_marker("general", 0, 3)
+        summary_part_marker("general", "abc123def456", 0, 3)
     with pytest.raises(ValueError, match="part"):
-        summary_part_marker("general", 4, 3)
+        summary_part_marker("general", "abc123def456", 4, 3)
 
 
 def test_render_summary_parts_passthrough_when_within_budget():
     plan = status_plan()
     result = ReviewAnalysis(verdict="patch_correct", summary="The patch looks good.", findings=[])
     files = [changed_file()]
-    parts = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    parts, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
     assert parts == [render_summary(plan, STATUS_SHA, result, [], files=files)]
+    assert re.fullmatch(r"[0-9a-f]{16}", revision)
 
 
 def test_render_summary_parts_splits_oversized_report_with_full_paths():
@@ -515,17 +521,45 @@ def test_render_summary_parts_splits_oversized_report_with_full_paths():
     ]
     result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
 
-    parts = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    parts, revision = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
 
     assert len(parts) >= 2
+    assert re.fullmatch(r"[0-9a-f]{16}", revision)
     for part in parts:
         assert len(part.encode("utf-8")) <= COMMENT_SAFE_BYTES
         assert "mistral-review-summary-part:v1" in part
+        assert f'"revision":"{revision}"' in part
     # Full paths are never truncated, even beyond the old 200-char cap.
     longest = files[-1].path
     assert len(longest) > 200
     assert any(longest in part for part in parts)
     assert sum("<!-- mistral-review-summary:v1" in part for part in parts) == 1
+
+
+def test_render_summary_parts_revision_identity_tracks_content():
+    """Same content yields the same revision; any change yields a new one."""
+    plan = status_plan()
+    files = [
+        changed_file(
+            path=f"src/{'p' * 190}/file-{index:04d}.py",
+            context_included=False,
+            skip_reason="over context budget",
+        )
+        for index in range(300)
+    ]
+    result = ReviewAnalysis(verdict="patch_correct", summary="Looks good.", findings=[])
+
+    parts_a, revision_a = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    parts_b, revision_b = render_summary_parts(plan, STATUS_SHA, result, [], files=files)
+    assert revision_a == revision_b
+    assert parts_a == parts_b
+
+    other = ReviewAnalysis(verdict="patch_incorrect", summary="Looks good.", findings=[])
+    _, revision_c = render_summary_parts(plan, STATUS_SHA, other, [], files=files)
+    assert revision_c != revision_a
+
+    _, revision_d = render_summary_parts(plan, "def789", result, [], files=files)
+    assert revision_d != revision_a
 
 
 def test_render_incomplete_notice_lists_failed_parts():
