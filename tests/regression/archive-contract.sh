@@ -179,5 +179,21 @@ if python3 "$ROOT/tools/release.py" create --source "$CUSTOM_SRC" --version "$VE
 fi
 pass "prompts/custom/ source refused"
 
+echo "== Test 20: exact-pin prerelease archive and checksums =="
+RC_VERSION="0.3.0-rc.1"
+RC_OUT="$DIST/prerelease"
+python3 "$ROOT/tools/release.py" create --source "$ROOT" --version "$RC_VERSION" --out "$RC_OUT"
+RC_ARCHIVE="$RC_OUT/mistral-review-workflow_${RC_VERSION}.tar.gz"
+[ -f "$RC_ARCHIVE" ] || fail "prerelease archive not created"
+grep -qE "^[0-9a-f]{64}  mistral-review-workflow_${RC_VERSION//./\\.}\.tar\.gz$" "$RC_OUT/checksums.txt" \
+  || fail "prerelease checksums.txt has the wrong exact filename"
+bash "$ROOT/tools/verify-archive.sh" \
+  --archive "$RC_ARCHIVE" \
+  --checksums "$RC_OUT/checksums.txt" \
+  --source "$ROOT" \
+  --require-license \
+  || fail "shared verification rejected the prerelease archive"
+pass "exact prerelease archive, checksums, and publication gates verified"
+
 echo ""
 echo "All regression tests passed (version ${VERSION})."

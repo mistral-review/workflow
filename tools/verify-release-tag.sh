@@ -6,7 +6,7 @@
 #   bash tools/verify-release-tag.sh <version>
 #
 # Checks:
-#   - <version> is a strict X.Y.Z;
+#   - <version> is existing X.Y.Z or strict SemVer X.Y.Z-prerelease (no build metadata);
 #   - the tag v<version> exists on the origin remote (the remote is the
 #     source of truth, not local refs);
 #   - the tag resolves to a commit that is an ancestor of origin/main, so
@@ -20,10 +20,14 @@ set -euo pipefail
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 VERSION="${1:-}"
-# Full-string match: a grep on a here-string would accept any one valid
-# line of a multiline value.
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || fail "invalid version '$VERSION' (expected strict X.Y.Z, e.g. 1.0.0)"
+# Full-string match: preserve existing stable acceptance and require strict
+# SemVer for new prerelease suffixes. Build metadata is not a release pin.
+STABLE_VERSION_CORE='[0-9]+\.[0-9]+\.[0-9]+'
+VERSION_CORE='(0|[1-9][0-9]*)'
+PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+VERSION_RE="^(${STABLE_VERSION_CORE}|${VERSION_CORE}\\.${VERSION_CORE}\\.${VERSION_CORE}-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)$"
+[[ "$VERSION" =~ $VERSION_RE ]] \
+  || fail "invalid version '$VERSION' (expected existing X.Y.Z or strict SemVer X.Y.Z-prerelease)"
 TAG="v${VERSION}"
 
 # The tag must exist on the remote.

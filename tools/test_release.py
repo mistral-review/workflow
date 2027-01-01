@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -121,13 +123,51 @@ def build_source_tree(root: Path, manifest: str = MANIFEST_OK) -> Path:
 
 class TestVersionValidation(unittest.TestCase):
     def test_valid_versions(self) -> None:
-        for version in ("0.1.0", "1.0.0", "10.20.30"):
+        for version in (
+            "0.1.0",
+            "1.0.0",
+            "10.20.30",
+            "01.1.0",
+            "1.01.0",
+            "1.0.01",
+            "0.3.0-rc.1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-x.7.z.92",
+            "1.0.0-alpha-b.1",
+            "1.0.0-0",
+            "1.0.0-00a",
+        ):
             self.assertEqual(release._validate_version(version), version)
 
     def test_invalid_versions(self) -> None:
-        for version in ("", "1.0", "1.0.0.0", "v1.0.0", "1.0.x", "latest", "1.0.0-beta"):
+        for version in (
+            "",
+            "1.0",
+            "1.0.0.0",
+            "v1.0.0",
+            "1.0.x",
+            "latest",
+            "01.1.0-rc.1",
+            "1.01.0-rc.1",
+            "1.0.01-rc.1",
+            "1.0.0-01",
+            "1.0.0-rc.01",
+            "1.0.0-",
+            "1.0.0-alpha..1",
+            "1.0.0+build",
+            "1.0.0-rc.1+build",
+        ):
             with self.assertRaises(release.ReleaseError, msg=version):
                 release._validate_version(version)
+
+    def test_prerelease_classification(self) -> None:
+        for version in ("0.1.0", "1.0.0", "10.20.30", "01.1.0"):
+            self.assertFalse(release._is_prerelease(version))
+        for version in ("0.3.0-rc.1", "1.0.0-alpha", "1.0.0-x.7.z.92"):
+            self.assertTrue(release._is_prerelease(version))
+        with self.assertRaises(release.ReleaseError):
+            release._is_prerelease("1.0.0+build")
 
     def test_multiline_versions_are_refused(self) -> None:
         # A line-anchored match would accept any one valid line among several.
@@ -387,6 +427,25 @@ class TestCreateArchive(unittest.TestCase):
             self.assertEqual(name, "mistral-review-workflow_0.1.0.tar.gz")
             self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
 
+    def test_create_produces_exact_prerelease_archive_and_checksums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            version = "0.3.0-rc.1"
+            archive = release.create_archive(src, tmp_path / "dist", version)
+            second = release.create_archive(src, tmp_path / "second", version)
+
+            self.assertEqual(archive.name, "mistral-review-workflow_0.3.0-rc.1.tar.gz")
+            self.assertEqual(archive.read_bytes(), second.read_bytes())
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            expected_line = f"{digest}  mistral-review-workflow_0.3.0-rc.1.tar.gz\n"
+            self.assertEqual((tmp_path / "dist/checksums.txt").read_text(encoding="utf-8"), expected_line)
+            self.assertEqual(
+                (tmp_path / "dist/checksums.txt").read_bytes(),
+                (tmp_path / "second/checksums.txt").read_bytes(),
+            )
+            release.verify_archive(archive)
+
     def test_archive_has_manifest_at_root_no_wrapping_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -452,7 +511,7 @@ class TestCreateArchive(unittest.TestCase):
             tmp_path = Path(tmp)
             src = build_source_tree(tmp_path)
             out = tmp_path / "dist"
-            for version in ("0.1.0", "0.2.0", "1.0.0"):
+            for version in ("0.1.0", "0.2.0", "1.0.0", "01.1.0", "0.3.0-rc.1", "1.0.0-alpha.1"):
                 archive = release.create_archive(src, out, version)
                 self.assertEqual(archive.name, f"mistral-review-workflow_{version}.tar.gz")
 
@@ -562,6 +621,30 @@ class TestCli(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("OK", result.stdout)
 
+    def test_cli_create_and_verify_prerelease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = build_source_tree(tmp_path)
+            out = tmp_path / "dist"
+            version = "0.3.0-rc.1"
+
+            result = self._run(
+                "create",
+                "--source",
+                str(src),
+                "--out",
+                str(out),
+                "--version",
+                version,
+                cwd=tmp_path,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            archive = out / "mistral-review-workflow_0.3.0-rc.1.tar.gz"
+            result = self._run("verify", "--archive", str(archive), cwd=tmp_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("OK", result.stdout)
+
     def test_cli_rejects_invalid_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -578,6 +661,186 @@ class TestCli(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("error", result.stderr)
+
+
+def _workflow_run_block(job: str, step_name: str) -> str:
+    """Extract one actual inline run block from the manual release workflow."""
+    lines = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8").splitlines()
+    current_job = ""
+    active = False
+    in_run = False
+    block: list[str] = []
+    for line in lines:
+        job_match = re.match(r"^  ([A-Za-z][A-Za-z0-9_-]*):$", line)
+        if job_match:
+            if block:
+                break
+            current_job = job_match.group(1)
+            active = False
+            in_run = False
+            continue
+        if current_job != job:
+            continue
+        step_match = re.match(r"^      - name: (.+)$", line)
+        if step_match:
+            if block:
+                break
+            active = step_match.group(1) == step_name
+            in_run = False
+            continue
+        if active and line.strip() == "run: |":
+            in_run = True
+            continue
+        if not in_run:
+            continue
+        if line.startswith("          "):
+            block.append(line[10:])
+        elif not line.strip():
+            block.append("")
+        else:
+            break
+    if not block:
+        raise AssertionError(f"workflow run block not found: {job}/{step_name}")
+    return "\n".join(block).rstrip() + "\n"
+
+
+class TestReleaseWorkflow(unittest.TestCase):
+    def _environment(self, root: Path, version: str) -> dict[str, str]:
+        env = os.environ.copy()
+        prerelease = "true" if "-" in version else "false"
+        minimum = version if prerelease == "true" else "0.3.0"
+        env.update(
+            {
+                "PATH": f"{root / 'bin'}:{env['PATH']}",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_REPOSITORY": "mistral-review/workflow",
+                "GITHUB_OUTPUT": str(root / "github-output.txt"),
+                "INPUT_VERSION": version,
+                "INPUT_CONFIRM": "RELEASE",
+                "BUILD_VERSION": version,
+                "BUILD_TAG_SHA": "0123456789abcdef0123456789abcdef01234567",
+                "BUILD_PRERELEASE": prerelease,
+                "BUILD_MINIMUM_CLI_VERSION": minimum,
+                "VERSION": version,
+                "GH_REPO": "mistral-review/workflow",
+                "GH_ARGS_FILE": str(root / "gh-args.jsonl"),
+            }
+        )
+        return env
+
+    def _run(self, script: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _validate(self, job: str, version: str, root: Path, **updates: str) -> subprocess.CompletedProcess[str]:
+        env = self._environment(root, version)
+        env.update(updates)
+        return self._run(_workflow_run_block(job, "Validate dispatch inputs"), env, root)
+
+    def _fake_gh(self, root: Path) -> None:
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        executable = bin_dir / "gh"
+        executable.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['GH_ARGS_FILE'], 'a', encoding='utf-8') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+
+    def _create(self, version: str, root: Path) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        self._fake_gh(root)
+        result = self._run(
+            _workflow_run_block("publish", "Create the GitHub release"),
+            self._environment(root, version),
+            root,
+        )
+        args_file = root / "gh-args.jsonl"
+        if args_file.exists():
+            calls = [json.loads(line) for line in args_file.read_text(encoding="utf-8").splitlines()]
+        else:
+            calls = []
+        return result, calls
+
+    def test_validate_accepts_stable_and_prerelease(self) -> None:
+        for job in ("build", "publish"):
+            for version in ("1.2.3", "01.1.0", "0.3.0-rc.1", "1.0.0-alpha.1"):
+                with self.subTest(job=job, version=version), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    result = self._validate(job, version, root)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if job == "build":
+                        output = (root / "github-output.txt").read_text(encoding="utf-8")
+                        prerelease = "true" if "-" in version else "false"
+                        minimum = version if prerelease == "true" else "0.3.0"
+                        self.assertIn(f"version={version}\n", output)
+                        self.assertIn(f"prerelease={prerelease}\n", output)
+                        self.assertIn(f"minimum_cli_version={minimum}\n", output)
+
+    def test_validate_refuses_malformed_versions(self) -> None:
+        for job in ("build", "publish"):
+            for version in ("01.1.0-rc.1", "1.0.0-01", "1.0.0-alpha..1", "1.0.0+build", "1.0.0-rc.1+build", "1.0.0\n"):
+                with self.subTest(job=job, version=version), tempfile.TemporaryDirectory() as tmp:
+                    result = self._validate(job, version, Path(tmp))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Invalid version", result.stderr)
+
+    def test_validate_preserves_refusal_gates(self) -> None:
+        cases = (
+            ("build", "1.2.3", {"GITHUB_REF": "refs/heads/feature"}, "main"),
+            ("build", "1.2.3", {"INPUT_CONFIRM": "NO"}, "not confirmed"),
+            ("publish", "1.2.3", {"BUILD_VERSION": "9.9.9"}, "do not match"),
+            ("publish", "0.3.0-rc.1", {"BUILD_PRERELEASE": "false"}, "channel metadata"),
+            ("publish", "0.3.0-rc.1", {"BUILD_MINIMUM_CLI_VERSION": "0.3.0"}, "channel metadata"),
+        )
+        for job, version, updates, message in cases:
+            with self.subTest(job=job, updates=updates), tempfile.TemporaryDirectory() as tmp:
+                result = self._validate(job, version, Path(tmp), **updates)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_create_uses_honest_metadata_and_exact_assets(self) -> None:
+        for version in ("1.2.3", "0.3.0-rc.1", "1.0.0-alpha.1"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                result, calls = self._create(version, Path(tmp))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(calls), 1)
+                args = calls[0]
+                self.assertEqual(args[:2], ["release", "create"])
+                self.assertIn(f"v{version}", args)
+                self.assertIn(f"release-assets/mistral-review-workflow_{version}.tar.gz", args)
+                self.assertIn("release-assets/checksums.txt", args)
+                self.assertIn("--verify-tag", args)
+                self.assertIn("--draft=false", args)
+                self.assertNotIn("--draft=true", args)
+
+                notes = args[args.index("--notes") + 1]
+                minimum = version if "-" in version else "0.3.0"
+                self.assertEqual(notes.count("minimum-cli-version:"), 1)
+                self.assertIn(f"minimum-cli-version: {minimum}", notes)
+                self.assertIn(f"mistral-review-workflow_{version}.tar.gz", notes)
+                if "-" in version:
+                    self.assertIn("--prerelease", args)
+                    self.assertIn("--latest=false", args)
+                else:
+                    self.assertFalse(any(arg.startswith("--prerelease") for arg in args))
+                    self.assertFalse(any(arg.startswith("--latest") for arg in args))
+
+                if version == "1.2.3":
+                    self.assertEqual(
+                        notes,
+                        "Mistral Review workflow 1.2.3. Assets: mistral-review-workflow_1.2.3.tar.gz and "
+                        "checksums.txt (SHA256, sha256sum format), built from the tagged commit on main. "
+                        "See docs/release-contract.md.\nminimum-cli-version: 0.3.0",
+                    )
 
 
 if __name__ == "__main__":

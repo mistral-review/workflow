@@ -109,7 +109,7 @@ expect_fail() {
 }
 
 echo "== Scenario 1: valid archive with Apache-2.0 LICENSE passes, multi-version =="
-for VERSION in 1.2.3 0.0.42 10.20.30; do
+for VERSION in 1.2.3 0.0.42 10.20.30 01.1.0 0.3.0-rc.1 1.0.0-alpha.1; do
   SRC="$WORK/src-$VERSION"
   OUT="$WORK/out-$VERSION"
   build_source "$SRC" "$APACHE_LICENSE"
@@ -216,8 +216,13 @@ expect_fail "denied .env file rejected" \
 
 echo "== Scenario 10: malformed invocations =="
 cp "$OUT/mistral-review-workflow_8.0.0.tar.gz" "$WORK/mistral-review-workflow_8.0.tar.gz"
-expect_fail "archive name without strict X.Y.Z rejected" \
+expect_fail "archive name without strict SemVer rejected" \
   --archive "$WORK/mistral-review-workflow_8.0.tar.gz" --source "$SRC"
+for VERSION in 08.0.0-rc.1 8.0.0-01 8.0.0-alpha..1 8.0.0+build 8.0.0-rc.1+build; do
+  cp "$OUT/mistral-review-workflow_8.0.0.tar.gz" "$WORK/mistral-review-workflow_$VERSION.tar.gz"
+  expect_fail "malformed version $VERSION rejected" \
+    --archive "$WORK/mistral-review-workflow_$VERSION.tar.gz" --source "$SRC"
+done
 expect_fail "missing archive file rejected" \
   --archive "$WORK/does-not-exist.tar.gz" --source "$SRC"
 expect_fail "unknown argument rejected" --bogus
