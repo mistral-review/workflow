@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version in strict X.Y.Z format (the tag vX.Y.Z must already exist on main)'
+        description: >-
+          Release version in existing X.Y.Z or strict SemVer X.Y.Z-prerelease format.
+          The tag v<version> must already exist on main; prereleases are exact pins only.
         required: true
         type: string
       confirm:
@@ -22,6 +24,8 @@ jobs:
     outputs:
       version: ${{ steps.validate.outputs.version }}
       tag_sha: ${{ steps.tag.outputs.tag_sha }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+      minimum_cli_version: ${{ steps.validate.outputs.minimum_cli_version }}
     steps:
       - name: Validate dispatch inputs
         id: validate
@@ -41,14 +45,30 @@ jobs:
             echo "Release not confirmed: set the confirm input to exactly RELEASE." >&2
             exit 1
           fi
-          # Full-string bash match: a grep on a here-string would accept any
-          # one valid line of a multiline input.
-          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid version '$INPUT_VERSION': expected strict X.Y.Z (e.g. 1.0.0)." >&2
+          # Full-string match: preserve existing stable acceptance and require
+          # strict SemVer for new prerelease suffixes. Build metadata is outside
+          # the exact-pin contract.
+          STABLE_VERSION_CORE='[0-9]+\.[0-9]+\.[0-9]+'
+          VERSION_CORE='(0|[1-9][0-9]*)'
+          PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          VERSION_RE="^(${STABLE_VERSION_CORE}|${VERSION_CORE}\\.${VERSION_CORE}\\.${VERSION_CORE}-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)$"
+          if [[ ! "$INPUT_VERSION" =~ $VERSION_RE ]]; then
+            echo "Invalid version '$INPUT_VERSION': expected existing X.Y.Z or strict SemVer X.Y.Z-prerelease; build metadata is refused." >&2
             exit 1
           fi
-          echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "Release dispatch validated for v$INPUT_VERSION on main."
+          if [[ "$INPUT_VERSION" == *-* ]]; then
+            PRERELEASE=true
+            MINIMUM_CLI_VERSION="$INPUT_VERSION"
+          else
+            PRERELEASE=false
+            MINIMUM_CLI_VERSION="0.3.0"
+          fi
+          {
+            echo "version=$INPUT_VERSION"
+            echo "prerelease=$PRERELEASE"
+            echo "minimum_cli_version=$MINIMUM_CLI_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release dispatch validated for v$INPUT_VERSION on main (prerelease=$PRERELEASE)."
 
       - name: Check out main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -148,6 +168,8 @@ jobs:
           INPUT_CONFIRM: ${{ inputs.confirm }}
           BUILD_VERSION: ${{ needs.build.outputs.version }}
           BUILD_TAG_SHA: ${{ needs.build.outputs.tag_sha }}
+          BUILD_PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          BUILD_MINIMUM_CLI_VERSION: ${{ needs.build.outputs.minimum_cli_version }}
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
@@ -158,10 +180,15 @@ jobs:
             echo "Release not confirmed: set the confirm input to exactly RELEASE." >&2
             exit 1
           fi
-          # Full-string bash match: a grep on a here-string would accept any
-          # one valid line of a multiline input.
-          if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid version '$INPUT_VERSION': expected strict X.Y.Z (e.g. 1.0.0)." >&2
+          # Full-string match: preserve existing stable acceptance and require
+          # strict SemVer for new prerelease suffixes. Build metadata is outside
+          # the exact-pin contract.
+          STABLE_VERSION_CORE='[0-9]+\.[0-9]+\.[0-9]+'
+          VERSION_CORE='(0|[1-9][0-9]*)'
+          PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          VERSION_RE="^(${STABLE_VERSION_CORE}|${VERSION_CORE}\\.${VERSION_CORE}\\.${VERSION_CORE}-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)$"
+          if [[ ! "$INPUT_VERSION" =~ $VERSION_RE ]]; then
+            echo "Invalid version '$INPUT_VERSION': expected existing X.Y.Z or strict SemVer X.Y.Z-prerelease; build metadata is refused." >&2
             exit 1
           fi
           # The raw inputs must agree with what the build job validated.
@@ -169,7 +196,18 @@ jobs:
             echo "Dispatch inputs do not match the validated build outputs." >&2
             exit 1
           fi
-          echo "Publication inputs validated for v$INPUT_VERSION."
+          if [[ "$INPUT_VERSION" == *-* ]]; then
+            PRERELEASE=true
+            MINIMUM_CLI_VERSION="$INPUT_VERSION"
+          else
+            PRERELEASE=false
+            MINIMUM_CLI_VERSION="0.3.0"
+          fi
+          if [ "$PRERELEASE" != "$BUILD_PRERELEASE" ] || [ "$MINIMUM_CLI_VERSION" != "$BUILD_MINIMUM_CLI_VERSION" ]; then
+            echo "Release channel metadata does not match the validated build outputs." >&2
+            exit 1
+          fi
+          echo "Publication inputs validated for v$INPUT_VERSION (prerelease=$PRERELEASE, minimum-cli-version=$MINIMUM_CLI_VERSION)."
 
       - name: Download release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -255,12 +293,21 @@ jobs:
           TAG="v${VERSION}"
           # --verify-tag fails if the tag is missing on the remote; the
           # existing-release check above plus gh's own conflict error mean
-          # this never overwrites a published release.
+          # this never overwrites a published release. Drafts are always
+          # refused. Stable keeps gh's automatic-latest default; prereleases
+          # are exact pins and are never marked latest.
+          RELEASE_ARGS=(--verify-tag --draft=false)
+          if [[ "$VERSION" == *-* ]]; then
+            MINIMUM_CLI_VERSION="$VERSION"
+            RELEASE_ARGS+=(--prerelease --latest=false)
+          else
+            MINIMUM_CLI_VERSION="0.3.0"
+          fi
           gh release create "$TAG" \
             "release-assets/mistral-review-workflow_${VERSION}.tar.gz" \
             "release-assets/checksums.txt" \
-            --verify-tag \
+            "${RELEASE_ARGS[@]}" \
             --title "$TAG" \
             --notes "Mistral Review workflow $VERSION. Assets: mistral-review-workflow_${VERSION}.tar.gz and checksums.txt (SHA256, sha256sum format), built from the tagged commit on main. See docs/release-contract.md.
-          minimum-cli-version: 0.3.0"
+          minimum-cli-version: $MINIMUM_CLI_VERSION"
           echo "Published GitHub release $TAG"

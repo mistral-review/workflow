@@ -8,15 +8,37 @@ official CLI [mistral-review/cli](https://github.com/mistral-review/cli)
 ## Release distribution
 
 Releases are published on the GitHub repository `mistral-review/workflow`
-under tags `vX.Y.Z`, on the
+under tags `v<version>`, on the
 [releases page](https://github.com/mistral-review/workflow/releases).
 
 Each release carries two assets:
 
 | Asset | Description |
 | --- | --- |
-| `mistral-review-workflow_X.Y.Z.tar.gz` | Gzipped tar archive of the workflow runtime |
+| `mistral-review-workflow_<version>.tar.gz` | Gzipped tar archive of the workflow runtime |
 | `checksums.txt` | SHA256 digest of the archive, in `sha256sum` format |
+
+### Stable and exact-pin prerelease versions
+
+Stable versions preserve the existing ASCII `X.Y.Z` acceptance unchanged,
+including legacy leading-zero numeric cores. New prerelease versions require a
+strict SemVer core and dot-separated prerelease identifiers
+(`X.Y.Z-<prerelease>`): their numeric core and numeric prerelease identifiers
+refuse leading zeroes, and identifiers must be nonempty ASCII letters, digits,
+or hyphens. For example, `0.3.0-rc.1`
+uses tag `v0.3.0-rc.1`, asset
+`mistral-review-workflow_0.3.0-rc.1.tar.gz`, and that exact asset filename in
+`checksums.txt`.
+
+Prereleases are **exact pins only**. Never substitute `latest` or another
+version in their tag or asset URLs. Consumer automatic latest/discovery remains
+stable-only in the CLI; the workflow also passes `--latest=false` when
+publishing a prerelease. Stable build metadata and prerelease build metadata
+(`+...`) are refused in this increment because artifact URL encoding and
+compatibility-marker precedence for build metadata need cross-repo arbitration.
+
+These examples define the local artifact contract only. No live RC tag,
+release, installation, or deployment has been performed or claimed.
 
 Releases are published manually through the **Release** workflow
 (`.github/workflows/release.yml`), dispatched from `main` only — see
@@ -81,9 +103,9 @@ elevates to `contents: write` (see below).
 ## Release workflow
 
 A separate, manually triggered workflow (`.github/workflows/release.yml`)
-builds, verifies and **publishes** a GitHub release from a stable tag. It runs
-only on `workflow_dispatch` from `main`; nothing is published automatically on
-push or tag creation.
+builds, verifies and **publishes** a GitHub release from a stable or exact-pin
+prerelease tag. It runs only on `workflow_dispatch` from `main`; nothing is
+published automatically on push or tag creation.
 
 To run it:
 
@@ -102,9 +124,11 @@ The workflow has two jobs.
 **`build` — Release archive build** (`contents: read`):
 
 - refuses to proceed unless the dispatch ref is `refs/heads/main`, the
-  confirmation field is exactly `RELEASE`, and the version matches strict
-  `X.Y.Z`; inputs reach the shell only through step `env`, never by
-  interpolation into script text;
+  confirmation field is exactly `RELEASE`, and the version matches the
+  existing `X.Y.Z` grammar or strict SemVer `X.Y.Z-prerelease`; inputs reach
+  the shell only through step `env`, never by interpolation into script text.
+  The build derives and outputs the version, prerelease flag, and minimum CLI
+  version;
 - checks out `main` with full history, then runs
   `tools/verify-release-tag.sh`: the tag `v<version>` must exist on `origin`
   and resolve (annotated tags are dereferenced) to a commit that is an
@@ -126,7 +150,9 @@ The workflow has two jobs.
 
 - never checks out the repository and never executes repository code, so the
   write token is never exposed to repository content;
-- re-validates the dispatch inputs and checks they match the build outputs;
+- independently re-validates the dispatch inputs, derives the prerelease flag
+  and minimum CLI version again, and checks all of them against the build
+  outputs;
 - downloads the artifact and requires exactly the two contract assets;
 - re-reads the tag through the GitHub API and refuses to publish unless it
   still points at the exact commit SHA the build verified — a tag moved
@@ -136,10 +162,31 @@ The workflow has two jobs.
 - really verifies the digest of the downloaded archive
   (`sha256sum -c checksums.txt`) and re-checks that the archive carries an
   Apache-2.0 `LICENSE` at its root — no publication without it;
-- creates the release with `gh release create --verify-tag`, attaching
-  exactly `mistral-review-workflow_<version>.tar.gz` and `checksums.txt`,
-  which is what the CLI downloads. The notes carry exactly one
-  `minimum-cli-version: 0.3.0` compatibility marker for the later CLI flow.
+- creates the release with `gh release create --verify-tag --draft=false`,
+  attaching exactly `mistral-review-workflow_<version>.tar.gz` and
+  `checksums.txt`, which is what the CLI downloads. Stable releases keep the
+  existing automatic-latest default. Prereleases add `--prerelease` and
+  `--latest=false`, so their GitHub metadata matches the version suffix and
+  they never become automatic latest candidates. Drafts and overwrites remain
+  refused.
+
+### Prerelease compatibility metadata
+
+Every release note carries exactly one `minimum-cli-version` marker. Stable
+releases retain `minimum-cli-version: 0.3.0`. A prerelease instead carries
+`minimum-cli-version: <exact-prerelease-version>`, for example
+`minimum-cli-version: 0.3.0-rc.1`. This marker is scoped only to that explicit
+prerelease pin; it does not lower or replace the stable channel minimum.
+
+The consuming CLI must arbitrate and implement channel-scoped SemVer
+comparison before using this metadata. An exact `0.3.0-rc.1` pin satisfies the
+example floor; a newer RC or stable CLI may satisfy it only when the user
+explicitly pins that RC worker. Older versions fail closed. Automatic
+discovery remains stable-only, and an RC marker never propagates into stable
+latest selection. If the CLI treats the marker as a global stable floor or
+cannot parse prereleases, it must refuse the RC artifact pending cross-repo
+arbitration. Build metadata remains refused until its encoding and precedence
+semantics are arbitrated too.
 
 ## Archive layout
 
@@ -223,7 +270,12 @@ docs/
    is read. A symlink could point outside the source tree or to credential
    material; `is_file()` follows it transparently, so the packaging script
    checks `is_symlink()` first and aborts.
-6. **Version format is `X.Y.Z`**, validated against `^\d+\.\d+\.\d+$`.
+6. **Version format preserves existing `X.Y.Z` acceptance and adds strict
+   SemVer `X.Y.Z-prerelease`**, using ASCII full-string validation. New
+   prerelease cores and numeric prerelease identifiers refuse leading zeroes,
+   and empty identifiers are refused. Build metadata (`+...`) is refused
+   pending cross-repo arbitration. Prereleases are exact pins only; stable
+   behavior is unchanged.
 7. **No publication without an Apache-2.0 LICENSE.** When the source tree
    carries a `LICENSE`, it must sit at the archive root and be the Apache-2.0
    text. The release build runs the shared verifier with `--require-license`,
@@ -251,11 +303,17 @@ Builds a release archive from the repository root.
 python3 tools/release.py create --version 0.1.0 --out dist/
 # -> dist/mistral-review-workflow_0.1.0.tar.gz
 # -> dist/checksums.txt
+
+# Exact-pin prerelease example (local artifact only, not a live release).
+python3 tools/release.py create --version 0.3.0-rc.1 --out dist-rc/
+# -> dist-rc/mistral-review-workflow_0.3.0-rc.1.tar.gz
+# -> dist-rc/checksums.txt, naming that exact RC asset
 ```
 
 - `--source` (default `.`): source root directory.
 - `--out` (default `dist`): output directory.
-- `--version` (required): release version in `X.Y.Z` format.
+- `--version` (required): stable `X.Y.Z` or exact-pin SemVer
+  `X.Y.Z-prerelease`; build metadata is refused.
 
 The script refuses to proceed if `mistral.json` is missing, carries a
 `deployment` key (in any form), has `kind` other than `"app"`, if any
@@ -310,12 +368,16 @@ python3 -m unittest tools.test_release -v     # unit tests (stdlib unittest)
 bash tests/regression/archive-contract.sh      # end-to-end regression suite
 bash tests/regression/verify-archive.sh        # shared verifier scenarios
 bash tests/regression/release-tag.sh           # tag verification Git scenarios
-TEST_VERSION=2.0.0 bash tests/regression/archive-contract.sh  # specific version
+TEST_VERSION=2.0.0 bash tests/regression/archive-contract.sh  # specific stable version
+TEST_VERSION=0.3.0-rc.1 bash tests/regression/archive-contract.sh  # exact-pin prerelease
 ```
 
 The regression suite defaults to version `1.2.3` (not `0.1.0`) so it
 provably does not depend on a frozen version. CI sets `TEST_VERSION` from
-the run identifiers; the release workflow sets it from the tag version.
+the run identifiers; the release workflow sets it from the tag version. The
+unit tests also execute the actual release-workflow validation and creation
+blocks with a fake `gh`, covering stable/RC metadata, exact assets, malformed
+inputs, and mismatch refusals without any live GitHub mutation.
 `tests/regression/verify-archive.sh` builds throwaway source trees and
 archives, and `tests/regression/release-tag.sh` builds throwaway remotes and
 clones — both under a `mktemp` directory, so the real repository and its refs

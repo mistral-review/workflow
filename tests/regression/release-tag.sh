@@ -119,7 +119,10 @@ expect_fail "local-only tag is rejected (the remote is the source of truth)" 4.0
 echo "== Scenario 7: invalid version strings =="
 new_remote invalid
 clone_repo invalid
-for VERSION in "" "1.0" "1.0.0.0" "v1.0.0" "1.0.x" "1.0.0-beta" "1.0.0 " "1.0.0;rm -rf /"; do
+for VERSION in \
+  "" "1.0" "1.0.0.0" "v1.0.0" "1.0.x" "1.0.0 " "1.0.0;rm -rf /" \
+  "01.1.0-rc.1" "1.0.0-01" "1.0.0-alpha..1" "1.0.0+build" "1.0.0-rc.1+build"
+do
   expect_fail "invalid version '$VERSION' rejected" "$VERSION"
 done
 # Multiline values: a grep on a here-string accepted any one valid line
@@ -135,6 +138,14 @@ new_remote moved
   && git commit -q -m three && git push -q origin main)
 clone_repo moved
 expect_sha "tag stays valid when main has moved ahead" 5.0.0 "$TIP_SHA"
+
+echo "== Scenario 9: exact-pin prerelease tags =="
+new_remote prerelease
+(cd "$SEED" && git tag v0.3.0-rc.1 && git push -q origin v0.3.0-rc.1)
+clone_repo prerelease
+expect_sha "lightweight prerelease tag resolves to the exact main commit" 0.3.0-rc.1 "$TIP_SHA"
+(cd "$SEED" && git tag -a v1.0.0-alpha.1 -m "prerelease 1.0.0-alpha.1" && git push -q origin v1.0.0-alpha.1)
+expect_sha "annotated prerelease tag dereferences to the exact main commit" 1.0.0-alpha.1 "$TIP_SHA"
 
 echo ""
 echo "All verify-release-tag.sh scenarios passed."

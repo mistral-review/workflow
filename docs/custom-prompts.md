@@ -220,8 +220,14 @@ verify both refuse any archive/source containing `prompts/custom/`; overrides
 are deployment-local and must survive extraction/update rather than being
 shipped as defaults.
 
-The workflow release notes declare exactly one
-`minimum-cli-version: 0.3.0` marker for the later CLI compatibility flow. This
-PR does not change CLI `DefaultReleaseVersion` or `CompatibilityPolicy`, does
-not publish a release, and does not claim that the cross-repository issue is
-complete.
+Stable workflow release notes retain exactly one
+`minimum-cli-version: 0.3.0` marker. Exact-pin prerelease notes instead carry
+`minimum-cli-version: <exact-prerelease-version>`, for example
+`minimum-cli-version: 0.3.0-rc.1`. The RC marker is scoped only to that
+explicit pin and does not lower the stable minimum. The CLI must arbitrate and
+implement channel-scoped SemVer comparison and stable-only discovery before
+consuming RC metadata; otherwise it must refuse the artifact. Build metadata
+is refused pending cross-repo arbitration. This increment does not change CLI
+`DefaultReleaseVersion` or `CompatibilityPolicy`, performs no live RC
+publication or installation, and does not claim that the cross-repository
+issue is complete.

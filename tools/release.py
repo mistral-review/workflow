@@ -4,7 +4,7 @@
 Release contract (mirrors the consumer in the sibling CLI repository,
 ``cli/internal/release/release.go``):
 
-- Archive asset: ``mistral-review-workflow_X.Y.Z.tar.gz``
+- Archive asset: ``mistral-review-workflow_<version>.tar.gz``
   - ``mistral.json`` sits at the archive root (no wrapping directory).
   - ``mistral.json`` has ``"kind": "app"`` and no ``deployment`` block.
   - ``prompts/review.md``, ``prompts/security.md`` and ``prompts/manifest.json``
@@ -13,16 +13,20 @@ Release contract (mirrors the consumer in the sibling CLI repository,
 - Checksums asset: ``checksums.txt``, external to the archive, in
   ``sha256sum`` format::
 
-      <sha256-of-archive>  mistral-review-workflow_X.Y.Z.tar.gz
+      <sha256-of-archive>  mistral-review-workflow_<version>.tar.gz
 
-- Version: ``X.Y.Z``, validated with a strict ASCII full-string match
-  (``[0-9]+\\.[0-9]+\\.[0-9]+`` via ``fullmatch``): Unicode digits and
-  embedded or trailing newlines are refused.
+- Version: existing ASCII ``X.Y.Z`` acceptance is preserved unchanged. New
+  ``X.Y.Z-prerelease`` forms require a strict SemVer core and identifiers,
+  validated with an ASCII full-string match. Numeric prerelease cores and
+  numeric prerelease identifiers refuse leading zeroes; empty identifiers,
+  Unicode digits, embedded/trailing newlines, and all build metadata (``+...``)
+  are refused. Prereleases are exact pins only.
 
 Only whitelisted runtime files are archived. Credential-like files and
 secret material are refused. Usage::
 
     python3 tools/release.py create --version 0.1.0
+    python3 tools/release.py create --version 0.3.0-rc.1
     python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
 """
 
@@ -39,10 +43,17 @@ import sys
 import tarfile
 from pathlib import Path, PurePosixPath
 
-# Strict ASCII full-string match: ``\d`` would accept Unicode digits and a
-# ``$`` anchor matches before a single trailing newline, so the pattern is
-# unanchored [0-9] and validated with fullmatch() instead.
-VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# Existing stable acceptance is preserved verbatim. New prerelease suffixes
+# use strict ASCII SemVer core and identifiers, validated with fullmatch():
+# ``\d`` would accept Unicode digits and ``$`` can match before a newline.
+# Build metadata is outside the exact-pin contract.
+_STABLE_VERSION_CORE = r"[0-9]+\.[0-9]+\.[0-9]+"
+_VERSION_CORE = r"(0|[1-9][0-9]*)"
+_PRERELEASE_ID = r"(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+VERSION_PATTERN = re.compile(
+    rf"({_STABLE_VERSION_CORE}|"
+    rf"{_VERSION_CORE}\.{_VERSION_CORE}\.{_VERSION_CORE}-{_PRERELEASE_ID}(\.{_PRERELEASE_ID})*)"
+)
 ASSET_PREFIX = "mistral-review-workflow_"
 CHECKSUMS_FILE = "checksums.txt"
 MANIFEST_FILE = "mistral.json"
@@ -185,8 +196,16 @@ def _validate_archive_prompts(entries: dict[str, bytes]) -> None:
 
 def _validate_version(version: str) -> str:
     if not VERSION_PATTERN.fullmatch(version):
-        raise ReleaseError(f"invalid version {version!r} (expected X.Y.Z, e.g. 0.1.0)")
+        raise ReleaseError(
+            f"invalid version {version!r} (expected existing X.Y.Z or strict SemVer "
+            "X.Y.Z-prerelease; build metadata is refused)"
+        )
     return version
+
+
+def _is_prerelease(version: str) -> bool:
+    """Return whether a validated version carries a prerelease suffix."""
+    return "-" in _validate_version(version)
 
 
 def _asset_name(version: str) -> str:
@@ -410,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     create_p = sub.add_parser("create", help="build the release archive")
     create_p.add_argument("--source", default=".", help="source root directory")
     create_p.add_argument("--out", default="dist", help="output directory")
-    create_p.add_argument("--version", required=True, help="release version X.Y.Z")
+    create_p.add_argument("--version", required=True, help="release version X.Y.Z or X.Y.Z-prerelease")
 
     verify_p = sub.add_parser("verify", help="verify an existing archive")
     verify_p.add_argument("--archive", required=True, help="archive path")

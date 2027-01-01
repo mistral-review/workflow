@@ -53,6 +53,12 @@ mkdir mistral-review && tar -xzf mistral-review-workflow_X.Y.Z.tar.gz -C mistral
 cd mistral-review
 ```
 
+Prerelease artifacts such as `0.3.0-rc.1` use the exact version in their tag
+and asset names and are **exact-pin only**; never substitute `latest`. The
+CLI's automatic discovery remains stable-only. See the
+[release contract](docs/release-contract.md) for compatibility-marker
+semantics and the local-only validation boundary.
+
 Building the archive locally from a clone remains available for development
 (see [Creating a release archive](#creating-a-release-archive)).
 
@@ -127,13 +133,17 @@ WORKER_COVERAGE=1 bash tools/run-worker-tests.sh     # tests + coverage gate
 
 ```bash
 # Build the archive and its external checksums file.
-# Version is parameterizable (X.Y.Z format).
+# Version is parameterizable (stable X.Y.Z or exact-pin SemVer prerelease).
 python3 tools/release.py create --version 0.1.0 --out dist/
 # -> dist/mistral-review-workflow_0.1.0.tar.gz  (mistral.json at root)
 # -> dist/checksums.txt                          (sha256sum format, external)
 
 # Verify an existing archive against the contract.
 python3 tools/release.py verify --archive dist/mistral-review-workflow_0.1.0.tar.gz
+
+# Exact-pin prerelease example (local artifact only, not a live release).
+python3 tools/release.py create --version 0.3.0-rc.1 --out dist-rc/
+python3 tools/release.py verify --archive dist-rc/mistral-review-workflow_0.3.0-rc.1.tar.gz
 
 # Run the packaging script unit tests.
 python3 -m unittest tools.test_release -v

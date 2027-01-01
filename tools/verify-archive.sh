@@ -3,7 +3,7 @@
 # workflow so the packaging contract is enforced in exactly one place.
 #
 # Usage (from the repository root):
-#   bash tools/verify-archive.sh --archive dist/mistral-review-workflow_X.Y.Z.tar.gz \
+#   bash tools/verify-archive.sh --archive dist/mistral-review-workflow_<version>.tar.gz \
 #     [--checksums dist/checksums.txt] [--source .] [--require-license]
 #
 # Checks, all against an already-built archive:
@@ -59,10 +59,14 @@ case "$ARCHIVE_NAME" in
 esac
 VERSION="${ARCHIVE_NAME#mistral-review-workflow_}"
 VERSION="${VERSION%.tar.gz}"
-# Full-string match, as in verify-release-tag.sh: a grep on a here-string
-# would accept any one valid line of a multiline value.
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || fail "archive name does not carry a strict X.Y.Z version: $ARCHIVE_NAME"
+# Full-string match, as in verify-release-tag.sh: preserve existing stable
+# acceptance and require strict SemVer for new prerelease suffixes.
+STABLE_VERSION_CORE='[0-9]+\.[0-9]+\.[0-9]+'
+VERSION_CORE='(0|[1-9][0-9]*)'
+PRERELEASE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+VERSION_RE="^(${STABLE_VERSION_CORE}|${VERSION_CORE}\\.${VERSION_CORE}\\.${VERSION_CORE}-${PRERELEASE_ID}(\\.${PRERELEASE_ID})*)$"
+[[ "$VERSION" =~ $VERSION_RE ]] \
+  || fail "archive name does not carry existing X.Y.Z or strict SemVer X.Y.Z-prerelease: $ARCHIVE_NAME"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
