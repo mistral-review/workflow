@@ -18,7 +18,9 @@ Prerequisites:
 
 - Bun — the version pinned by `packageManager` in `package.json`;
   `install-all` downloads it when another one is on PATH.
-- Python `>=3.12,<3.15` and `uv` (the repo wraps it in `tools/uv.sh`).
+- Python `>=3.12,<3.15` and `uv` (the repo wraps it in `tools/uv.sh`). An old
+  uv cannot read `uv.lock`: use the version pinned in
+  [.github/workflows/ci.yml](.github/workflows/ci.yml) or newer.
 - The `mistral` CLI only for running or deploying the app locally.
 
 ```bash
@@ -27,24 +29,42 @@ bun run install-all   # install both the Bun and the uv workspaces
 
 ## Checks to run before opening a PR
 
-```bash
-bun run check          # build, then every project's checks (run this one)
-bun run test           # every project's tests through NX
-bunx nx run <project>:check   # checks of a single project
-
-# Packaging (release archive contract):
-python3 -m unittest tools.test_release -v
-bash tests/regression/archive-contract.sh
-```
-
-The worker's pytest suite runs through the uv wrapper; the exact invocation
-(with the environment variables that isolate it from external services) is
-in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+CI runs the checks below. They need uv, not Bun:
 
 ```bash
 bash tools/uv.sh sync --all-packages --frozen
-bash tools/uv.sh run --no-sync pytest -o asyncio_mode=auto \
-  apps/worker/tests packages/py/env/tests packages/py/utils/tests
+
+# Lint, formatting and types
+bash tools/uv.sh run --no-sync ruff check .
+bash tools/uv.sh run --no-sync ruff format --check .
+bash tools/uv.sh run --no-sync ty check --project apps/worker apps/worker/src
+
+# Worker and shared-package tests, isolated from external services,
+# with the coverage gate
+WORKER_COVERAGE=1 bash tools/run-worker-tests.sh
+
+# Prompt regression harness (recorded mode, no API call)
+python3 tests/regression/prompts/harness.py --check-diffs
+python3 tests/regression/prompts/harness.py --compare tests/regression/prompts/baseline-report.json
+
+# Packaging (release archive contract)
+python3 -m unittest tools.test_release -v
+bash tests/regression/archive-contract.sh
+bash tests/regression/verify-archive.sh
+bash tests/regression/release-tag.sh
+```
+
+CI also verifies a freshly built archive, and lints the shell scripts and
+workflow files. [AGENTS.md](AGENTS.md) has the archive commands and the extra
+tests to run when you change the prompts.
+
+With Bun installed, the NX targets cover part of the same checks (not ruff,
+the coverage gate, the prompt harness or packaging):
+
+```bash
+bun run check          # build, then every project's checks
+bun run test           # every project's tests through NX
+bunx nx run <project>:check   # checks of a single project
 ```
 
 Python dependencies go through the wrapper, never a bare `uv add`:
