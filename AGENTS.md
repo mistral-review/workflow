@@ -83,11 +83,11 @@ If the `docstral` MCP server is available, use it: it is highly recommended. It 
 - The worker reads pull requests it does not control: treat diffs, comments and file contents as untrusted input.
 - Plausible failures worth a review finding: a webhook delivered twice, an activity retried after a partial publication, a GitHub or Mistral API error or rate limit, a very large PR, a malformed model answer.
 - What matters most: a leaked secret, a review triggered by an unauthorized author or repository, duplicated or lost comments, a review that looks complete when part of the PR was skipped, an unexpected model cost.
-- Accepted limits are listed in `docs/setup-limitations.md`; do not report them again.
+- Accepted limits are in `docs/setup-limitations.md`, under "Idempotence limits" and "Known friction points"; do not report them again. The steps listed there as not tested are unproven, not accepted: a defect found in one is a valid finding.
 
 ## Rules
 
-- Automated tests never contact a real external service, even with a fake credential. Use the existing fakes, such as `patch_http_send` in `apps/worker/tests/support/http_clients.py`. The prompt harness's `--live` mode costs API credits and needs maintainer authorization: never run it from tests or CI.
+- Automated tests never contact a real external service, even with a fake credential. Use the existing fakes, such as `FakeChat` and `FakeSession` in `apps/worker/tests/mistral_review/test_activities.py`. The prompt harness's `--live` mode costs API credits and needs maintainer authorization: never run it from tests or CI.
 - `install-all` runs the bun version that `packageManager` in `package.json` pins, and downloads it when another one is on PATH. Keep that pin, and do not install another bun.
 - Install with `install-all` and `tools/uv.sh`, not a bare `bun install` or `uv sync`: the wrapper sets up the package indexes, and `uv sync` without `--all-packages` leaves workspace members out.
 - `.env` is generated from the installed capabilities and is not committed. A setting that your own code reads is declared in `.env.example`, which says how.
